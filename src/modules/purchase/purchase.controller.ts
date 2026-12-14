@@ -71,7 +71,9 @@ export class PurchaseController {
       const returns = await PurchaseService.getPurchaseReturns({
         vendorId: req.query.vendorId as string,
         status: req.query.status as string,
-        search: req.query.search as string
+        search: req.query.search as string,
+        procurementOrderId: req.query.procurementOrderId as string,
+        id: req.query.id as string
       });
       res.json(returns);
     } catch (error) {
@@ -90,8 +92,8 @@ export class PurchaseController {
 
   static async updatePurchaseReturn(req: Request, res: Response) {
     try {
-      const { status, reason } = req.body || {};
-      const ret = await PurchaseService.updatePurchaseReturn(req.params.id, { status, reason }, actorFromUser((req as any).user));
+      const { status, reason, dispatchedAt, dispatchReference, vendorAcknowledgedAt, creditNoteRef } = req.body || {};
+      const ret = await PurchaseService.updatePurchaseReturn(req.params.id, { status, reason, dispatchedAt, dispatchReference, vendorAcknowledgedAt, creditNoteRef }, actorFromUser((req as any).user));
       res.json(ret);
     } catch (error) {
       res.status((error as any).statusCode || 400).json({ error: (error as Error).message });

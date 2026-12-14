@@ -245,23 +245,23 @@ test('a failure while posting rolls back the GRN, PO counters and stock together
   assert.equal(await stockOf(m.id), 0);
 });
 
-test('QC-rejected units become a return; the undelivered balance stays pending', async () => {
+test('QC-rejected units become a return; rejected units do not reopen the delivery balance', async () => {
   const m = await newMaterial();
   const po = await newPO([{ materialId: m.id, qty: 100 }]);
   const id = po.poItems[0].id;
   // 50 delivered, 10 of them damaged. 50 never delivered.
-  const r = await receive(po.id, { items: [line(id, 50, { rejectedQty: 10 })] });
+  assert.equal((await receive(po.id, { items: [line(id, 50, { rejectedQty: 10 })] })).status, 400, 'rejected qty needs a reason');
+  const r = await receive(po.id, { items: [line(id, 50, { rejectedQty: 10, rejectionReason: 'Torn bags' })] });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   const ret = await prisma.purchaseReturn.findFirstOrThrow({ where: { procurementOrderId: po.id }, include: { items: true } });
   assert.equal(ret.items.reduce((s, i) => s + i.quantity, 0), 10, 'only the damaged 10 are returned, not the 50 undelivered');
+  assert.equal(ret.items[0].reason, 'Torn bags');
   const s = await summary(po.id);
   assert.equal(s.lines[0].acceptedQty, 40);
-  assert.equal(s.lines[0].pendingQty, 60, '50 undelivered + 10 rejected awaiting the return');
-  assert.equal(await stockOf(m.id), 40);
-
-  // Completing the return counts the rejected 10 as fulfilled; 50 stay pending.
-  const done = await call(srv.base, 'PATCH', `/api/purchase/returns/${ret.id}`, token(), { status: 'COMPLETED', reason: 'Damaged bags' });
-  assert.equal(done.status, 200, JSON.stringify(done.body));
+  assert.equal(s.lines[0].deliveredQty, 50);
+  assert.equal(s.lines[0].pendingQty, 50, 'only the undelivered 50 stay pending');
+  assert.equal(s.lines[0].returnPendingQty, 10);
+  assert.equal(await stockOf(m.id), 40, 'rejected units never enter stock');
   const stored = await prisma.procurementOrderItem.findUniqueOrThrow({ where: { id } });
   assert.deepEqual([stored.receivedQty, stored.pendingQty], [50, 50]);
   assert.equal((await prisma.procurementOrder.findUniqueOrThrow({ where: { id: po.id } })).status, 'PARTIALLY_RECEIVED');

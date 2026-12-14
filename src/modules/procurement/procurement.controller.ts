@@ -57,11 +57,11 @@ export class ProcurementController {
       const user = (req as any).user;
       const franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
 
-      const po = await ProcurementService.createPurchaseOrder({ ...req.body, franchiseId });
+      const po = await ProcurementService.createPurchaseOrder({ ...req.body, franchiseId }, actorFromUser(user));
       res.status(201).json(po);
     } catch (error: any) {
       console.error(`[ProcurementController] createPO Error:`, error);
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode && error.statusCode < 500 ? error.statusCode : 400).json({ error: error.message });
     }
   }
 
@@ -176,11 +176,12 @@ export class ProcurementController {
    */
   static async recordAdvance(req: Request, res: Response) {
     try {
-      const { advancePaid, amount, accountId, paymentMode } = req.body || {};
+      const { advancePaid, amount, accountId, paymentMode, reference } = req.body || {};
       const po = await ProcurementService.recordAdvancePayment(req.params.id, {
         amount: amount ?? advancePaid,
         accountId,
         paymentMode,
+        reference,
         actor: actorFromUser((req as any).user)
       });
       res.json(po);

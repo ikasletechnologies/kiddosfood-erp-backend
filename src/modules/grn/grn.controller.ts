@@ -76,7 +76,7 @@ export class GRNController {
         { ...body, performedBy: user?.email || user?.userId, user },
         { post, rejectionReason: body.rejectionReason, user }
       );
-      res.status(201).json(result);
+      res.status(result.duplicate ? 200 : 201).json(result);
     } catch (error: any) {
       res.status(grnErrorStatus(error)).json({ error: grnErrorMessage(error) });
     }

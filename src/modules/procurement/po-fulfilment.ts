@@ -1,27 +1,40 @@
 /**
  * Purchase Order receipt (fulfilment) state, per PO line.
  *
- * Single source of truth for "how much of this PO line has been received and
- * how much is still pending". Used by GRN creation, GRN posting, GRN-rejection
- * return completion, short-close and the PO summary / pending-items APIs, so
- * all of them agree.
+ * Single source of truth for "how much of this PO line was delivered,
+ * accepted, rejected, returned and is still to come". Used by GRN creation,
+ * GRN posting, short-close and the PO summary / pending-items APIs.
  *
- *   receivedQty = accepted qty on POSTED (COMPLETED) GRNs
- *               + qty of COMPLETED GRN-rejection purchase returns
- *                 (rejected goods count as fulfilled only once returned),
- *                 capped at what is still open after the accepted qty
- *   pendingQty  = orderedQty - receivedQty        (0 once short-closed)
+ * Every physical delivery is one GRN. Each GRN line is either
+ *   ORDER        delivered against the original PO quantity, or
+ *   REPLACEMENT  replacing goods rejected earlier (only when the vendor agreed
+ *                to replace them: GRN-rejection return resolution REPLACEMENT).
  *
- * The undelivered balance of a partial delivery is simply pendingQty. It is
- * never turned into a purchase return.
+ * Per PO line, over POSTED GRNs (COMPLETED, or REJECTED = fully rejected):
+ *   deliveredQty  = received on ORDER lines (accepted + rejected)
+ *   acceptedQty   = accepted on all lines (what entered stock)
+ *   rejectedQty   = rejected on all lines (never entered stock)
+ *   receivedQty   = deliveredQty capped at orderedQty (stored on the PO line)
+ *   pendingQty    = orderedQty - deliveredQty   (0 once short-closed)
  *
- * Draft (PENDING) GRNs do not consume pendingQty; they are reported as
- * draftQty, and posting re-validates against pendingQty under the row locks.
+ * Rejected goods are delivered goods: they do NOT reopen the PO delivery
+ * balance. Their return is tracked on the GRN-rejection purchase return:
+ *   returnPendingQty       rejected qty on returns not yet COMPLETED
+ *   returnCompletedQty     rejected qty on COMPLETED returns
+ *   replacementPendingQty  qty the vendor still owes as replacement
+ *                          (returns in REPLACEMENT_PENDING) - kept separate
+ *                          from pendingQty so it is never double counted.
+ *
+ * Draft (PENDING) GRNs do not consume anything; they are reported as
+ * draftQty, and posting re-validates under the row locks.
  */
 import { isPOReceiptEligible } from './po-receipt-status';
 
 const EPS = 0.0001;
 const round = (n: number) => Number(n.toFixed(4));
+
+export const GRN_RECEIPT_TYPES = ['ORDER', 'REPLACEMENT'] as const;
+export type GRNReceiptType = typeof GRN_RECEIPT_TYPES[number];
 
 export interface POLineFulfilment {
   poItemId: string;
@@ -30,25 +43,38 @@ export interface POLineFulfilment {
   itemName: string | null;
   unit: string;
   orderedQty: number;
-  acceptedQty: number;   // accepted on posted GRNs
-  rejectedQty: number;   // rejected on posted GRNs (QC)
-  returnedQty: number;   // rejected qty counted as fulfilled via completed returns
-  receivedQty: number;   // fulfilled = accepted + returned (capped)
-  pendingQty: number;    // still receivable
-  draftQty: number;      // on PENDING (draft) GRNs, not yet posted
+  deliveredQty: number;          // delivered against the order (accepted + rejected)
+  acceptedQty: number;           // accepted into stock (all receipt types)
+  rejectedQty: number;           // rejected at inspection (all receipt types)
+  receivedQty: number;           // deliveredQty capped at orderedQty
+  pendingQty: number;            // remaining to deliver against the order
+  returnPendingQty: number;      // rejected qty whose return is not resolved yet
+  returnCompletedQty: number;    // rejected qty on completed returns
+  returnedQty: number;           // legacy alias of returnCompletedQty
+  replacementDueQty: number;     // rejected qty the vendor agreed to replace
+  replacementReceivedQty: number;// replacement delivered (REPLACEMENT GRN lines)
+  replacementPendingQty: number; // replacement still owed
+  draftQty: number;              // ORDER qty on draft GRNs, not yet posted
+  draftReplacementQty: number;   // REPLACEMENT qty on draft GRNs
 }
 
 export interface POFulfilment {
   po: any;
   lines: POLineFulfilment[];
-  totals: { orderedQty: number; receivedQty: number; pendingQty: number; acceptedQty: number; rejectedQty: number; draftQty: number };
+  totals: {
+    orderedQty: number; deliveredQty: number; receivedQty: number; pendingQty: number; acceptedQty: number; rejectedQty: number;
+    returnPendingQty: number; returnCompletedQty: number; replacementPendingQty: number; draftQty: number;
+  };
   shortClosed: boolean;
   shortClosedQty: number;
   fullyReceived: boolean;
+  replacementPending: boolean;
 }
 
 /** Statuses the receipt flow may move forward (never DRAFT/CLOSED/CANCELLED/billing states). */
 const RECEIPT_PROGRESS_STATUSES = ['PENDING_APPROVAL', 'APPROVED', 'ORDERED', 'SENT', 'PARTIALLY_RECEIVED'];
+/** GRN statuses whose quantities are final (posted or fully rejected). */
+const POSTED_GRN_STATUSES = ['COMPLETED', 'REJECTED'];
 
 /**
  * Row-level locks for a receipt against a PO: the PO row first, then every
@@ -76,6 +102,11 @@ export function resolvePOLine<T extends { id: string; inventoryItemId: string | 
   return poItems.find(p => p.inventoryItemId === grnItem.materialId);
 }
 
+export function normalizeReceiptType(value: unknown): GRNReceiptType {
+  const v = String(value || 'ORDER').toUpperCase();
+  return v === 'REPLACEMENT' ? 'REPLACEMENT' : 'ORDER';
+}
+
 export async function computePOFulfilment(tx: any, poId: string, opts: { excludeGrnId?: string } = {}): Promise<POFulfilment | null> {
   const po = await tx.procurementOrder.findUnique({
     where: { id: poId },
@@ -85,49 +116,66 @@ export async function computePOFulfilment(tx: any, poId: string, opts: { exclude
   // Stable line order (the order lines were created in has no timestamp).
   const poItems: any[] = [...po.poItems].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  const [grnItems, completedReturns] = await Promise.all([
+  const [grnItems, rejectionReturns] = await Promise.all([
     tx.goodsReceiptItem.findMany({
       where: {
         grn: {
           poId,
-          status: { in: ['COMPLETED', 'PENDING'] },
+          status: { in: [...POSTED_GRN_STATUSES, 'PENDING'] },
           ...(opts.excludeGrnId ? { id: { not: opts.excludeGrnId } } : {})
         }
       },
-      select: { poItemId: true, materialId: true, receivedQty: true, acceptedQty: true, rejectedQty: true, grn: { select: { status: true } } }
+      select: { poItemId: true, materialId: true, receivedQty: true, acceptedQty: true, rejectedQty: true, receiptType: true, grn: { select: { status: true } } }
     }),
     tx.purchaseReturn.findMany({
-      where: { procurementOrderId: poId, returnSource: 'GRN_REJECTION', status: 'COMPLETED' },
-      select: { items: { select: { itemName: true, quantity: true } } }
+      where: { procurementOrderId: poId, returnSource: 'GRN_REJECTION', status: { not: 'CANCELLED' } },
+      select: { status: true, resolution: true, items: { select: { poItemId: true, materialId: true, itemName: true, quantity: true, replacementReceivedQty: true } } }
     })
   ]);
 
-  const acc = new Map<string, { accepted: number; rejected: number; draft: number; returned: number }>();
-  for (const p of poItems) acc.set(p.id, { accepted: 0, rejected: 0, draft: 0, returned: 0 });
+  const zero = () => ({ delivered: 0, accepted: 0, rejected: 0, replacementReceived: 0, draft: 0, draftReplacement: 0, returnPending: 0, returnCompleted: 0, replacementDue: 0, replacementPending: 0 });
+  const acc = new Map<string, ReturnType<typeof zero>>();
+  for (const p of poItems) acc.set(p.id, zero());
 
   for (const gi of grnItems) {
     const line = resolvePOLine(poItems, gi);
     if (!line) continue;
     const a = acc.get(line.id)!;
-    if (gi.grn.status === 'COMPLETED') {
+    const replacement = normalizeReceiptType(gi.receiptType) === 'REPLACEMENT';
+    if (POSTED_GRN_STATUSES.includes(gi.grn.status)) {
       a.accepted += gi.acceptedQty || 0;
       a.rejected += gi.rejectedQty || 0;
+      if (replacement) a.replacementReceived += gi.receivedQty || 0;
+      else a.delivered += gi.receivedQty || 0;
+    } else if (replacement) {
+      a.draftReplacement += gi.receivedQty || 0;
     } else {
       a.draft += gi.receivedQty || 0;
     }
   }
 
-  // Completed GRN-rejection returns are keyed by line name (that is what the
-  // return document stores; see PurchaseService.createGrnRejectionReturn).
+  // Return lines: by PO line id, else material, else (legacy) line name.
   const lineByName = new Map<string, string>();
   for (const p of poItems) {
     const key = (p.itemName || p.inventoryItem?.name || '').toLowerCase().trim();
     if (key && !lineByName.has(key)) lineByName.set(key, p.id);
   }
-  for (const r of completedReturns) {
-    for (const item of r.items) {
-      const lineId = lineByName.get((item.itemName || '').toLowerCase().trim());
-      if (lineId) acc.get(lineId)!.returned += item.quantity || 0;
+  const lineForReturnItem = (it: any): string | undefined =>
+    (it.poItemId && acc.has(it.poItemId) ? it.poItemId : undefined)
+    || (it.materialId ? poItems.find(p => p.inventoryItemId === it.materialId)?.id : undefined)
+    || lineByName.get((it.itemName || '').toLowerCase().trim());
+  for (const r of rejectionReturns) {
+    for (const it of r.items) {
+      const lineId = lineForReturnItem(it);
+      if (!lineId) continue;
+      const a = acc.get(lineId)!;
+      const qty = it.quantity || 0;
+      if (r.status === 'COMPLETED') a.returnCompleted += qty;
+      else a.returnPending += qty;
+      if (r.resolution === 'REPLACEMENT') {
+        a.replacementDue += qty;
+        if (r.status === 'REPLACEMENT_PENDING') a.replacementPending += Math.max(0, qty - (it.replacementReceivedQty || 0));
+      }
     }
   }
 
@@ -136,9 +184,8 @@ export async function computePOFulfilment(tx: any, poId: string, opts: { exclude
   const lines: POLineFulfilment[] = poItems.map(p => {
     const a = acc.get(p.id)!;
     const ordered = p.quantity || 0;
-    const returnedCounted = Math.min(Math.max(0, ordered - a.accepted), a.returned);
-    const received = Math.min(ordered, a.accepted + returnedCounted);
-    const open = Math.max(0, ordered - received);
+    const received = Math.min(ordered, a.delivered);
+    const open = Math.max(0, ordered - a.delivered);
     if (shortClosed) shortClosedQty += open;
     return {
       poItemId: p.id,
@@ -147,22 +194,33 @@ export async function computePOFulfilment(tx: any, poId: string, opts: { exclude
       itemName: p.itemName || p.inventoryItem?.name || null,
       unit: p.unit || p.inventoryItem?.unit || 'UNIT',
       orderedQty: round(ordered),
+      deliveredQty: round(a.delivered),
       acceptedQty: round(a.accepted),
       rejectedQty: round(a.rejected),
-      returnedQty: round(returnedCounted),
       receivedQty: round(received),
       pendingQty: shortClosed ? 0 : round(open < EPS ? 0 : open),
+      returnPendingQty: round(a.returnPending),
+      returnCompletedQty: round(a.returnCompleted),
+      returnedQty: round(a.returnCompleted),
+      replacementDueQty: round(a.replacementDue),
+      replacementReceivedQty: round(a.replacementReceived),
+      replacementPendingQty: round(a.replacementPending < EPS ? 0 : a.replacementPending),
       draftQty: round(a.draft),
+      draftReplacementQty: round(a.draftReplacement),
     };
   });
 
   const sum = (k: keyof POLineFulfilment) => round(lines.reduce((s, l) => s + (l[k] as number), 0));
   const totals = {
     orderedQty: sum('orderedQty'),
+    deliveredQty: sum('deliveredQty'),
     receivedQty: sum('receivedQty'),
     pendingQty: sum('pendingQty'),
     acceptedQty: sum('acceptedQty'),
     rejectedQty: sum('rejectedQty'),
+    returnPendingQty: sum('returnPendingQty'),
+    returnCompletedQty: sum('returnCompletedQty'),
+    replacementPendingQty: sum('replacementPendingQty'),
     draftQty: sum('draftQty'),
   };
   return {
@@ -172,6 +230,7 @@ export async function computePOFulfilment(tx: any, poId: string, opts: { exclude
     shortClosed,
     shortClosedQty: round(shortClosedQty),
     fullyReceived: lines.length > 0 && lines.every(l => l.pendingQty <= EPS),
+    replacementPending: lines.some(l => l.replacementPendingQty > EPS),
   };
 }
 
@@ -199,7 +258,7 @@ export async function syncPOReceiptState(tx: any, poId: string): Promise<POFulfi
   }
 
   if (RECEIPT_PROGRESS_STATUSES.includes(f.po.status) && !f.shortClosed) {
-    const anyReceived = f.lines.some(l => l.receivedQty > EPS);
+    const anyReceived = f.lines.some(l => l.deliveredQty > EPS);
     const next = f.fullyReceived ? 'RECEIVED' : anyReceived ? 'PARTIALLY_RECEIVED' : f.po.status;
     if (next !== f.po.status || (f.fullyReceived && !f.po.received)) {
       await tx.procurementOrder.update({ where: { id: poId }, data: { status: next, received: f.fullyReceived } });
@@ -230,6 +289,18 @@ export function grnDisplayStatus(status: string): 'DRAFT' | 'POSTED' | 'CANCELLE
     case 'REJECTED': return 'REJECTED';
     default: return 'DRAFT';
   }
+}
+
+/**
+ * Why a PO cannot take a REPLACEMENT GRN, or null when it can. Replacements
+ * are a separate obligation: allowed on fully received, closed-for-payment
+ * or short-closed POs while the vendor still owes replacement goods.
+ */
+export function replacementBlockReason(po: { status: string }, replacementPending: boolean): string | null {
+  if (po.status === 'CANCELLED') return 'This Purchase Order is cancelled. New GRNs are not allowed.';
+  if (po.status === 'DRAFT') return 'This Purchase Order is still a draft. Complete it before receiving goods.';
+  if (!replacementPending) return 'No replacement is pending for this Purchase Order. Replacements are owed only for rejected goods whose return is resolved as Replacement.';
+  return null;
 }
 
 /** Why a PO cannot take a new GRN, or null when it can. */

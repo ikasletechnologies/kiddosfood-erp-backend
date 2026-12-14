@@ -8,6 +8,28 @@ import { syncPOReceiptState } from '../procurement/po-fulfilment';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 
+
+export interface GrnReturnUpdateInput {
+  status: string;
+  reason?: string;
+  dispatchedAt?: string;
+  dispatchReference?: string;
+  vendorAcknowledgedAt?: string;
+  creditNoteRef?: string;
+}
+
+/** Allowed next statuses of a GRN-rejection return (see advanceGrnReturn). */
+export const GRN_RETURN_FLOW: Record<string, string[]> = {
+  PENDING: ['APPROVED'],
+  APPROVED: ['RETURNED_TO_VENDOR'],
+  RETURNED_TO_VENDOR: ['VENDOR_ACKNOWLEDGED', 'CREDIT_PENDING', 'REPLACEMENT_PENDING'],
+  VENDOR_ACKNOWLEDGED: ['CREDIT_PENDING', 'REPLACEMENT_PENDING'],
+  CREDIT_PENDING: ['COMPLETED'],
+  REPLACEMENT_PENDING: ['CREDIT_PENDING', 'COMPLETED'],
+  COMPLETED: [],
+};
+export const GRN_RETURN_STEPS = ['PENDING', 'APPROVED', 'RETURNED_TO_VENDOR', 'VENDOR_ACKNOWLEDGED', 'CREDIT_PENDING | REPLACEMENT_PENDING', 'COMPLETED'];
+
 type ReturnItemInput = {
   itemName: string;
   quantity: number;
@@ -208,10 +230,12 @@ export class PurchaseService {
 
   // ─── Purchase Returns ────────────────────────────────────────────────────────
 
-  static async getPurchaseReturns(filters: { vendorId?: string; status?: string; search?: string }) {
+  static async getPurchaseReturns(filters: { vendorId?: string; status?: string; search?: string; procurementOrderId?: string; id?: string }) {
     const where: any = {};
+    if (filters.id) where.id = filters.id;
     if (filters.vendorId) where.vendorId = filters.vendorId;
     if (filters.status) where.status = filters.status;
+    if (filters.procurementOrderId) where.procurementOrderId = filters.procurementOrderId;
     if (filters.search) {
       where.OR = [
         { returnNumber: { contains: filters.search, mode: 'insensitive' } },
@@ -220,7 +244,7 @@ export class PurchaseService {
     }
     return prisma.purchaseReturn.findMany({
       where,
-      include: { vendor: true, procurementOrder: true, items: true },
+      include: { vendor: true, procurementOrder: true, items: true, goodsReceipt: { select: { id: true, grnNumber: true, receivedAt: true } } },
       orderBy: { createdAt: 'desc' }
     });
   }
@@ -555,7 +579,7 @@ export class PurchaseService {
    * closes the PO quantity (no stock or vendor-ledger effect — rejected goods
    * never entered stock and were never billed).
    */
-  static async createGrnRejectionReturn(tx: any, grnId: string, reason?: string | null) {
+  static async createGrnRejectionReturn(tx: any, grnId: string, reason?: string | null, createdById?: string | null) {
     const existing = await tx.purchaseReturn.findUnique({ where: { goodsReceiptId: grnId }, include: { items: true } });
     if (existing) return existing;
 
@@ -570,7 +594,8 @@ export class PurchaseService {
 
     const { Decimal } = Prisma;
     const items = lines.map((i: any) => {
-      const poItem = grn.procurementOrder.poItems.find((p: any) => p.inventoryItemId === i.materialId);
+      const poItem = (i.poItemId && grn.procurementOrder.poItems.find((p: any) => p.id === i.poItemId))
+        || grn.procurementOrder.poItems.find((p: any) => p.inventoryItemId === i.materialId);
       const quantity = Number(i.rejectedQty);
       const rate = Number(i.price);
       return {
@@ -581,24 +606,43 @@ export class PurchaseService {
         rate,
         totalAmount: new Decimal(quantity).times(rate).toDecimalPlaces(4).toNumber(),
         materialId: i.materialId,
+        // Linked to the exact PO line and GRN line it was rejected on.
+        poItemId: poItem?.id || null,
+        grnItemId: i.id,
+        reason: i.rejectionReason || null,
       };
     });
     const refundAmount = items.reduce((s: number, i: any) => new Decimal(s).plus(i.totalAmount).toNumber(), 0);
+    // Header reason: the GRN-level reason, else the line reasons.
+    const lineReasons = [...new Set(items.map((i: any) => i.reason).filter(Boolean))];
+    const headerReason = (reason || '').trim()
+      || (lineReasons.length ? lineReasons.join('; ').slice(0, 500) : '')
+      || 'PENDING_RETURN_REASON';
 
-    return tx.purchaseReturn.create({
+    const created = await tx.purchaseReturn.create({
       data: {
         returnNumber: await generateReturnNumber(tx),
         procurementOrderId: grn.poId,
         vendorId: grn.procurementOrder.vendorId,
         goodsReceiptId: grn.id,
-        reason: (reason || '').trim() || 'PENDING_RETURN_REASON',
+        reason: headerReason,
         returnSource: 'GRN_REJECTION',
+        // RETURN_PENDING: created, NOT yet physically returned.
         status: 'PENDING',
         refundAmount,
+        createdById: createdById || null,
         items: { create: items }
       },
       include: { items: true }
     });
+    await writeAuditLog(tx, {
+      module: 'PURCHASE_RETURN',
+      action: 'CREATED',
+      recordId: created.id,
+      newValue: { returnNumber: created.returnNumber, returnSource: 'GRN_REJECTION', goodsReceiptId: grn.id, grnNumber: grn.grnNumber, poId: grn.poId, items: items.map((i: any) => ({ poItemId: i.poItemId, grnItemId: i.grnItemId, quantity: i.quantity, reason: i.reason })) },
+      actor: createdById ? { userId: createdById } : undefined
+    });
+    return created;
   }
 
   /**
@@ -646,7 +690,10 @@ export class PurchaseService {
     }
   }
 
-  static async updatePurchaseReturn(id: string, data: { status: string; reason?: string }, actor?: AuditActor) {
+  static async updatePurchaseReturn(id: string, data: GrnReturnUpdateInput, actor?: AuditActor) {
+    const source = await prisma.purchaseReturn.findUnique({ where: { id }, select: { returnSource: true } });
+    if (!source) throw new AppError('Purchase Return not found', 404);
+    if (source.returnSource === 'GRN_REJECTION') return this.advanceGrnReturn(id, data, actor);
     const { status } = data;
     if (status === 'APPROVED') {
       throw new Error('APPROVED status is no longer supported. Use COMPLETED instead.');
@@ -732,6 +779,117 @@ export class PurchaseService {
         where: { id },
         data: { status: status as any },
         include: { vendor: true, items: true, procurementOrder: true }
+      });
+    });
+  }
+
+  /**
+   * GRN-rejection return lifecycle. Rejected goods never entered stock and
+   * were never billed, so every step is logistics only (no stock, no vendor
+   * ledger). Creating the return does NOT mean the goods left: each physical
+   * step is recorded explicitly.
+   *
+   *   PENDING (return pending) -> APPROVED (ready for dispatch)
+   *   -> RETURNED_TO_VENDOR (dispatched: date, reference)
+   *   -> VENDOR_ACKNOWLEDGED (optional)
+   *   -> CREDIT_PENDING | REPLACEMENT_PENDING (vendor's resolution)
+   *   -> COMPLETED (credit: credit-note reference recorded;
+   *                 replacement: automatically when the replacement GRN posts)
+   *
+   * Row-locked; each transition is a conditional claim on the current status
+   * (a concurrent duplicate gets 409) and is audit-logged.
+   */
+  private static async advanceGrnReturn(id: string, data: GrnReturnUpdateInput, actor?: AuditActor) {
+    const target = String(data.status || '').toUpperCase();
+    const allowedTargets = Object.values(GRN_RETURN_FLOW).flat();
+    if (target === 'CANCELLED') {
+      throw new AppError('A GRN rejection return cannot be cancelled: the rejected goods must be returned to the vendor and resolved by credit or replacement.', 400);
+    }
+    if (!allowedTargets.includes(target)) {
+      throw new AppError(`Invalid status "${data.status}". GRN rejection returns move through: ${GRN_RETURN_STEPS.join(' -> ')}.`, 400);
+    }
+    const parseDate = (v: unknown, label: string): Date | null => {
+      if (v === undefined || v === null || v === '') return null;
+      const d = new Date(String(v));
+      if (isNaN(d.getTime())) throw new AppError(`Invalid ${label}.`, 400);
+      if (d.getTime() > Date.now() + 5 * 60 * 1000) throw new AppError(`${label} cannot be in the future.`, 400);
+      return d;
+    };
+    const text = (v: unknown, max: number) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, max) : null);
+
+    return prisma.$transaction(async (tx) => {
+      const locked: any[] = await tx.$queryRaw`SELECT id FROM "PurchaseReturn" WHERE id = ${id} FOR UPDATE`;
+      if (!locked.length) throw new AppError('Purchase Return not found', 404);
+      const existing = await tx.purchaseReturn.findUniqueOrThrow({ where: { id }, include: { items: true } });
+      const from = existing.status;
+      if (from === target) {
+        throw new AppError(`Return ${existing.returnNumber} is already ${target}.`, 409);
+      }
+      if (!(GRN_RETURN_FLOW[from] || []).includes(target)) {
+        throw new AppError(`Cannot move return ${existing.returnNumber} from ${from} to ${target}. Next allowed: ${(GRN_RETURN_FLOW[from] || []).join(', ') || 'none (resolved)'}.`, 409);
+      }
+
+      const now = new Date();
+      const update: Record<string, unknown> = { status: target };
+      const reason = text(data.reason, 500);
+      switch (target) {
+        case 'APPROVED': {
+          if (!reason && (!existing.reason || existing.reason === 'PENDING_RETURN_REASON')) {
+            throw new AppError('Return reason is required before approving this GRN product return.', 400);
+          }
+          if (reason) update.reason = reason;
+          update.approvedAt = now;
+          break;
+        }
+        case 'RETURNED_TO_VENDOR': {
+          update.dispatchedAt = parseDate(data.dispatchedAt, 'dispatch date') || now;
+          update.dispatchReference = text(data.dispatchReference, 120);
+          break;
+        }
+        case 'VENDOR_ACKNOWLEDGED': {
+          update.vendorAcknowledgedAt = parseDate(data.vendorAcknowledgedAt, 'acknowledgement date') || now;
+          break;
+        }
+        case 'CREDIT_PENDING':
+        case 'REPLACEMENT_PENDING': {
+          if (from === 'REPLACEMENT_PENDING' && existing.items.some(i => (i.replacementReceivedQty || 0) > 0)) {
+            throw new AppError('Replacement goods were already received against this return; it cannot be switched to credit.', 409);
+          }
+          update.resolution = target === 'CREDIT_PENDING' ? 'CREDIT' : 'REPLACEMENT';
+          if (!existing.vendorAcknowledgedAt) {
+            update.vendorAcknowledgedAt = parseDate(data.vendorAcknowledgedAt, 'acknowledgement date') || now;
+          }
+          break;
+        }
+        case 'COMPLETED': {
+          if (from === 'REPLACEMENT_PENDING') {
+            const owed = existing.items.reduce((s, i) => s + Math.max(0, (i.quantity || 0) - (i.replacementReceivedQty || 0)), 0);
+            if (owed > 0.0001) {
+              throw new AppError(`Replacement of ${Number(owed.toFixed(4))} unit(s) is still pending. It completes automatically when the replacement GRN is posted.`, 409);
+            }
+          } else {
+            update.creditNoteRef = text(data.creditNoteRef, 120);
+          }
+          update.completedAt = now;
+          break;
+        }
+      }
+
+      const claimed = await tx.purchaseReturn.updateMany({ where: { id, status: from }, data: update as any });
+      if (claimed.count !== 1) throw new AppError('Return status changed concurrently — reload and try again.', 409);
+
+      await writeAuditLog(tx, {
+        module: 'PURCHASE_RETURN',
+        action: `STATUS_${target}`,
+        recordId: id,
+        oldValue: { status: from },
+        newValue: { ...update, returnSource: existing.returnSource, returnNumber: existing.returnNumber },
+        actor
+      });
+
+      return tx.purchaseReturn.findUnique({
+        where: { id },
+        include: { vendor: true, items: true, procurementOrder: true, goodsReceipt: { select: { id: true, grnNumber: true } } }
       });
     });
   }

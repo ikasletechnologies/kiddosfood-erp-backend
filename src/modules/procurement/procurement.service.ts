@@ -10,6 +10,7 @@ import { AccountService } from '../finance/account.service';
 import { computeGstFromRate, resolveSellerState } from '../../utils/gst-tax.util';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
+import { assertAdvanceMatchesTerms, normalizeAdvancePayment, normalizePaymentTerms } from './po-payment-terms';
 
 /** Statuses in which a PO has had no receipt/billing effect and may be cancelled (audit C-05). */
 export const PO_CANCELLABLE_STATUSES: string[] = ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'ORDERED', 'SENT'];
@@ -706,9 +707,13 @@ export class ProcurementService {
     discountAmount?: number;
     freightCost?: number;
     paymentTerms?: string;
+    // Fresh money paid to the vendor now (advance). `advancePaid` then only
+    // means "vendor credit applied". Without it the legacy behaviour applies
+    // (advancePaid consumes credit first, the rest is new money from accountId).
+    advancePayment?: { amount: number; accountId: string; paymentMode?: string; reference?: string };
     items: Array<{ inventoryItemId: string; quantity: number; price: number; gstRate?: number; unit?: string; isBulk?: boolean; productId?: string }>;
     manualTax?: { cgst: number, sgst: number, igst: number };
-  }) {
+  }, actor?: AuditActor) {
     if (!Array.isArray(data.items) || data.items.length === 0) {
       throw new Error('A Purchase Order must contain at least one item.');
     }
@@ -876,15 +881,35 @@ export class ProcurementService {
     // reserved to other open POs, so the same credit can't be handed out
     // twice).
     const existingCredit = await this.getAvailableAdvance(data.vendorId);
-    const providedAmount = data.advancePaid || 0;
-    // const finalPaidOnPO = Math.max(autoApplied, providedAmount);
-    const newMoneyPayment = Math.max(0, providedAmount - existingCredit);
-    // The rest of providedAmount (up to what existing credit covers) isn't
-    // new money — it's previously-received advance being spent on this PO.
-    // That consumption still has to be written to the ledger below, or
-    // getVendorBalance() keeps reporting it as available and the same
-    // credit could be "applied" to every future PO forever.
-    const appliedFromCredit = Math.min(providedAmount, existingCredit);
+    const paymentTerms = normalizePaymentTerms(data.paymentTerms);
+    const advancePayment = normalizeAdvancePayment(data.advancePayment);
+    let providedAmount: number;
+    let newMoneyPayment: number;
+    let appliedFromCredit: number;
+    if (advancePayment) {
+      // Explicit split: credit applied (advancePaid) + fresh money paid now.
+      const creditRequested = Math.max(0, Number(data.advancePaid) || 0);
+      if (creditRequested > existingCredit + 0.01) {
+        throw new AppError(`Only ₹${existingCredit.toFixed(2)} vendor credit is available to apply.`, 400);
+      }
+      appliedFromCredit = Math.min(creditRequested, existingCredit);
+      newMoneyPayment = advancePayment.amount;
+      providedAmount = Number((appliedFromCredit + newMoneyPayment).toFixed(2));
+    } else {
+      providedAmount = data.advancePaid || 0;
+      newMoneyPayment = Math.max(0, providedAmount - existingCredit);
+      // The rest of providedAmount (up to what existing credit covers) isn't
+      // new money — it's previously-received advance being spent on this PO.
+      appliedFromCredit = Math.min(providedAmount, existingCredit);
+    }
+    // Advance must fit the PO total and the selected terms (Partial:
+    // 0 < advance < total; 100%: advance = total). Drafts are not checked.
+    assertAdvanceMatchesTerms({
+      terms: paymentTerms,
+      isDraft: savedPOStatus(data.status) === 'DRAFT',
+      advance: providedAmount,
+      total: totalAmount,
+    });
 
     try {
       return await prisma.$transaction(async (tx) => {
@@ -927,7 +952,7 @@ export class ProcurementService {
           internalNotes: data.internalNotes,
           vendorNotes: data.vendorNotes,
           deliveryInstructions: data.deliveryInstructions,
-          paymentTerms: data.paymentTerms || 'IMMEDIATE',
+          paymentTerms,
           status: savedPOStatus(data.status) as any,
           poItems: {
             create: poItemsData.map((item) => ({
@@ -960,24 +985,38 @@ export class ProcurementService {
       // after, which duplicated the Payment row, duplicated the ledger row,
       // and double-deducted the account balance for the same advance.
       if (newMoneyPayment > 0) {
-        if (!data.accountId) throw new Error('Source Account ID is required for advance payment.');
+        const sourceAccount = advancePayment?.accountId || data.accountId;
+        if (!sourceAccount) throw new Error('Source Account ID is required for advance payment.');
 
-        await FinanceService.createPayment({
+        // Payment row + vendor-ledger DEBIT + account debit (with balance
+        // check) in this same transaction: if the account can't cover it,
+        // the PO is not created either.
+        const payment = await FinanceService.createPayment({
           tx,
           amount: newMoneyPayment,
           type: 'ADVANCE',
           flow: 'OUT',
           status: 'PAID',
-          sourceAccount: data.accountId,
-          method: 'CASH',
+          sourceAccount,
+          method: advancePayment?.method || 'CASH',
+          reference: advancePayment?.reference,
           sourceModule: 'PROCUREMENT',
           linkedDocType: 'PO',
-          linkedDocId: po.poNumber,
+          linkedDocId: advancePayment ? po.id : po.poNumber,
           entityType: 'VENDOR',
           entityId: data.vendorId,
           note: `Advance Payment for PO #${po.poNumber}`,
-          createdBy: 'SYSTEM_PO'
+          createdBy: actor?.label || actor?.userId || 'SYSTEM_PO'
         });
+        if (advancePayment) {
+          await writeAuditLog(tx, {
+            module: 'PURCHASE_ORDER',
+            action: 'ADVANCE_RECORDED',
+            recordId: po.id,
+            newValue: { amount: newMoneyPayment, creditApplied: appliedFromCredit, paymentId: (payment as any)?.id, accountId: sourceAccount, paymentMode: advancePayment.method, paymentTerms, poNumber: po.poNumber },
+            actor
+          });
+        }
       }
 
       // Existing credit spent on this PO is recorded on the PO itself
@@ -1083,7 +1122,7 @@ export class ProcurementService {
       if (data.internalNotes !== undefined) updateData.internalNotes = data.internalNotes;
       if (data.vendorNotes !== undefined) updateData.vendorNotes = data.vendorNotes;
       if (data.deliveryInstructions !== undefined) updateData.deliveryInstructions = data.deliveryInstructions;
-      if (data.paymentTerms !== undefined) updateData.paymentTerms = data.paymentTerms;
+      if (data.paymentTerms !== undefined) updateData.paymentTerms = normalizePaymentTerms(data.paymentTerms);
 
       if (data.items && data.items.length > 0) {
         const [vendorForTax, sellerState] = await Promise.all([
@@ -1275,7 +1314,7 @@ export class ProcurementService {
    * POs that are still open and to the PO's unpaid balance. Row-locked and
    * audited. Cancelling the resulting payment reverses all of it.
    */
-  static async recordAdvancePayment(poId: string, input: { amount: unknown; accountId?: unknown; paymentMode?: unknown; actor?: AuditActor }) {
+  static async recordAdvancePayment(poId: string, input: { amount: unknown; accountId?: unknown; paymentMode?: unknown; reference?: unknown; actor?: AuditActor }) {
     const amount = typeof input.amount === 'number' ? input.amount : Number(input.amount);
     if (!Number.isFinite(amount) || amount <= 0) throw new AppError('Advance amount must be a number greater than zero.', 400);
     if (typeof input.accountId !== 'string' || !input.accountId) throw new AppError('Select the account the advance is paid from.', 400);
@@ -1301,6 +1340,7 @@ export class ProcurementService {
         status: 'PAID',
         sourceAccount: input.accountId,
         method,
+        reference: typeof input.reference === 'string' && input.reference.trim() ? input.reference.trim().slice(0, 120) : undefined,
         sourceModule: 'PROCUREMENT',
         linkedDocType: 'PO',
         linkedDocId: po.id,

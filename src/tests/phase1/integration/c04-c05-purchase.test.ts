@@ -81,15 +81,22 @@ test('C-04: GRN approval generates exactly one return from the GRN\'s own reject
   const ledgerBefore = await prisma.vendorLedger.findMany({ where: { vendorId: vendor.id } });
   const payableBefore = ledgerBefore.reduce((s, r) => s + (r.type === 'CREDIT' ? r.amount : -r.amount), 0);
 
-  // Submitting the return (with a reason) closes the PO line but must NOT
-  // reduce the payable — the rejected goods were never billed.
-  const done = await call(srv.base, 'PATCH', `/api/purchase/returns/${ret.id}`, tokenFor(sa), { status: 'COMPLETED', reason: 'Damaged in transit' });
-  assert.equal(done.status, 200, JSON.stringify(done.body));
+  // All 10 were delivered (7 accepted + 3 rejected): the PO is fully
+  // received at once; the return is resolved separately.
+  assert.equal((await prisma.procurementOrder.findUniqueOrThrow({ where: { id: po.id } })).status, 'RECEIVED', '7 accepted + 3 rejected = 10 delivered');
+
+  // Walking the return to COMPLETED (credit) must NOT reduce the payable —
+  // the rejected goods were never billed.
+  const step = (body: any) => call(srv.base, 'PATCH', `/api/purchase/returns/${ret.id}`, tokenFor(sa), body);
+  assert.equal((await step({ status: 'COMPLETED', reason: 'Damaged in transit' })).status, 409, 'cannot skip the return lifecycle');
+  for (const body of [{ status: 'APPROVED', reason: 'Damaged in transit' }, { status: 'RETURNED_TO_VENDOR' }, { status: 'CREDIT_PENDING' }, { status: 'COMPLETED', creditNoteRef: 'CN-1' }]) {
+    const r = await step(body);
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+  }
   const ledgerAfter = await prisma.vendorLedger.findMany({ where: { vendorId: vendor.id } });
   const payableAfter = ledgerAfter.reduce((s, r) => s + (r.type === 'CREDIT' ? r.amount : -r.amount), 0);
   assert.ok(Math.abs(payableAfter - payableBefore) < 0.001, `payable unchanged (${payableBefore} -> ${payableAfter})`);
   assert.equal(await prisma.vendorLedger.count({ where: { vendorId: vendor.id, referenceType: 'RETURN' } }), 0);
-  assert.equal((await prisma.procurementOrder.findUniqueOrThrow({ where: { id: po.id } })).status, 'RECEIVED', '7 accepted + 3 returned = 10 ordered');
   assert.equal(await auditCount('PURCHASE_RETURN', 'STATUS_COMPLETED', ret.id), 1);
 });
 

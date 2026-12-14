@@ -10,7 +10,8 @@ import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { resolveSellerState } from '../../utils/gst-tax.util';
 import {
   computePOFulfilment, lockPOForReceipt, resolvePOLine, syncPOReceiptState,
-  receiptBlockReason, poReceiptStatus, grnDisplayStatus
+  receiptBlockReason, replacementBlockReason, poReceiptStatus, grnDisplayStatus,
+  normalizeReceiptType, type GRNReceiptType
 } from '../procurement/po-fulfilment';
 
 const EPS = 0.0001;
@@ -37,6 +38,11 @@ export interface GRNLineInput {
   lotNumber?: string;
   warehouseId?: string;
   binId?: string;
+  /** ORDER (default) = against the PO quantity; REPLACEMENT = replacing rejected goods. */
+  receiptType?: string;
+  /** Why the rejected quantity was rejected (required when rejectedQty > 0 on the new endpoint). */
+  rejectionReason?: string;
+  inspectionNotes?: string;
 }
 
 export interface GRNCreateInput {
@@ -50,8 +56,24 @@ export interface GRNCreateInput {
   unloadingCost?: number;
   performedBy?: string;
   user?: any;
+  /** Vendor delivery challan / invoice reference for this delivery. */
+  vendorReference?: string;
+  notes?: string;
+  /** Client-generated key; resubmitting the same key returns the existing GRN. */
+  idempotencyKey?: string;
+  /** Default receipt type for lines that do not set their own. */
+  receiptType?: string;
+  /** GRN-level reason, used for rejected lines without their own reason. */
+  rejectionReason?: string;
   items: GRNLineInput[];
 }
+
+const cleanText = (value: unknown, max: number): string | null => {
+  if (typeof value !== 'string') return null;
+  const t = value.trim();
+  return t ? t.slice(0, max) : null;
+};
+
 
 export class GRNService {
   /**
@@ -105,20 +127,35 @@ export class GRNService {
       },
       include: {
         procurementOrder: { include: { vendor: true, poItems: true } },
-        items: { include: { inventoryItem: true, warehouse: true, warehouseBin: true } }
+        items: { include: { inventoryItem: true, warehouse: true, warehouseBin: true } },
+        purchaseReturn: { select: { id: true, returnNumber: true, status: true, resolution: true } },
+        // Purchase bill raised by this GRN's approval (accepted goods only).
+        invoices: { select: { id: true, invoiceNumber: true, amount: true, status: true } }
       },
       orderBy: { createdAt: 'desc' }
     });
   }
 
   static async getById(id: string) {
-    return prisma.goodsReceipt.findUnique({
+    const grn = await prisma.goodsReceipt.findUnique({
       where: { id },
       include: {
         procurementOrder: { include: { vendor: true, poItems: { include: { inventoryItem: true } } } },
-        items: { include: { inventoryItem: true, warehouse: true, warehouseBin: true } }
+        items: { include: { inventoryItem: true, warehouse: true, warehouseBin: true, inventoryBatch: { select: { id: true, batchNumber: true, lotNumber: true } } } },
+        purchaseReturn: { select: { id: true, returnNumber: true, status: true, resolution: true } }
       }
     });
+    if (!grn) return grn;
+    const [withNames] = await this.attachCreatorNames([grn]);
+    return { ...withNames, displayStatus: grnDisplayStatus(grn.status) };
+  }
+
+  /** Adds createdByName (user's full name) to GRNs that recorded createdById. */
+  private static async attachCreatorNames<T extends { createdById?: string | null }>(grns: T[]): Promise<Array<T & { createdByName: string | null }>> {
+    const ids = [...new Set(grns.map(g => g.createdById).filter((v): v is string => !!v))];
+    const users = ids.length ? await prisma.user.findMany({ where: { id: { in: ids } }, select: { id: true, fullName: true } }) : [];
+    const nameById = new Map(users.map(u => [u.id, u.fullName]));
+    return grns.map(g => ({ ...g, createdByName: g.createdById ? nameById.get(g.createdById) || null : null }));
   }
 
   /**
@@ -150,11 +187,19 @@ export class GRNService {
       where: { poId },
       include: {
         vendor: { select: { id: true, name: true } },
-        items: { include: { inventoryItem: { select: { name: true, unit: true } }, poItem: { select: { id: true, itemName: true } } } }
+        purchaseReturn: { select: { id: true, returnNumber: true, status: true, resolution: true } },
+        items: {
+          include: {
+            inventoryItem: { select: { name: true, unit: true } },
+            poItem: { select: { id: true, itemName: true } },
+            warehouse: { select: { id: true, name: true } },
+            inventoryBatch: { select: { id: true, batchNumber: true, lotNumber: true } }
+          }
+        }
       },
       orderBy: { createdAt: 'desc' }
     });
-    return grns.map(g => ({
+    return (await this.attachCreatorNames(grns)).map(g => ({
       ...g,
       displayStatus: grnDisplayStatus(g.status),
       totalReceivedQty: Number(g.items.reduce((s, i) => s + (i.receivedQty || 0), 0).toFixed(4)),
@@ -170,8 +215,16 @@ export class GRNService {
   static async getPOSummary(poId: string) {
     const f = await computePOFulfilment(prisma, poId);
     if (!f) throw new AppError('Purchase Order not found', 404);
-    const grns = await this.getGRNsForPO(poId);
+    const [grns, returns] = await Promise.all([
+      this.getGRNsForPO(poId),
+      prisma.purchaseReturn.findMany({
+        where: { procurementOrderId: poId },
+        include: { items: true, goodsReceipt: { select: { id: true, grnNumber: true } } },
+        orderBy: { createdAt: 'desc' }
+      })
+    ]);
     const blockReason = receiptBlockReason(f.po, f.fullyReceived);
+    const replacementBlock = replacementBlockReason(f.po, f.replacementPending);
     return {
       poId: f.po.id,
       poNumber: f.po.poNumber,
@@ -184,9 +237,18 @@ export class GRNService {
       shortClosedQty: f.shortClosedQty,
       canReceive: !blockReason,
       message: blockReason,
+      // Replacement deliveries (for rejected goods the vendor agreed to replace)
+      // are a separate obligation from the order balance above.
+      canReceiveReplacement: !replacementBlock,
+      replacementMessage: replacementBlock,
       totals: f.totals,
-      lines: f.lines.map(l => ({ ...l, selectable: !blockReason && l.pendingQty > 0 })),
-      grns
+      lines: f.lines.map(l => ({
+        ...l,
+        selectable: !blockReason && l.pendingQty > 0,
+        replacementSelectable: !replacementBlock && l.replacementPendingQty > 0
+      })),
+      grns,
+      returns
     };
   }
 
@@ -271,7 +333,38 @@ export class GRNService {
    * every PO line). Same validation and locking as the new endpoint.
    */
   static async createFromPO(poId: string, data: GRNCreateInput) {
-    return prisma.$transaction(tx => this.createDraftInTx(tx, poId, data, { strict: false }), GRN_TX_OPTIONS);
+    const key = this.idempotencyKeyOf(data);
+    if (key) {
+      const existing = await this.findByIdempotencyKey(key, poId);
+      if (existing) return existing;
+    }
+    try {
+      return await prisma.$transaction(tx => this.createDraftInTx(tx, poId, data, { strict: false }), GRN_TX_OPTIONS);
+    } catch (err) {
+      const existing = key ? await this.findByIdempotencyKey(key, poId) : null;
+      if (existing) return existing;
+      throw err;
+    }
+  }
+
+  private static idempotencyKeyOf(data: GRNCreateInput): string | null {
+    const key = cleanText(data.idempotencyKey, 100);
+    if (key && !/^[A-Za-z0-9_.:-]+$/.test(key)) throw new AppError('Invalid idempotency key.', 400);
+    return key;
+  }
+
+  /** The GRN already created for this submission key (must belong to the same PO). */
+  private static async findByIdempotencyKey(key: string, poId: string) {
+    const existing = await prisma.goodsReceipt.findUnique({
+      where: { idempotencyKey: key },
+      include: {
+        vendor: { select: { id: true, name: true } },
+        procurementOrder: { include: { vendor: true, poItems: true } },
+        items: { include: { inventoryItem: true } }
+      }
+    });
+    if (existing && existing.poId !== poId) throw new AppError('This submission key was already used for a different Purchase Order.', 409);
+    return existing;
   }
 
   /**
@@ -286,11 +379,31 @@ export class GRNService {
       const role = String(opts.user?.role?.name || opts.user?.role || '').toUpperCase();
       if (opts.user && role !== 'SUPER_ADMIN') throw new AppError('Only a Super Admin can post a GRN. Save it as a draft instead.', 403);
     }
-    const grnId = await prisma.$transaction(async tx => {
-      const grn = await this.createDraftInTx(tx, poId, data, { strict: true });
-      if (post) await this.approveInTx(tx, grn.id, opts.user, { rejectionReason: opts.rejectionReason });
-      return grn.id;
-    }, GRN_TX_OPTIONS);
+    // Duplicate submission (double click, network retry): the same key
+    // returns the GRN already created - no second GRN, stock or return.
+    const key = this.idempotencyKeyOf(data);
+    let duplicate = false;
+    let grnId: string;
+    const existing = key ? await this.findByIdempotencyKey(key, poId) : null;
+    if (existing) {
+      duplicate = true;
+      grnId = existing.id;
+    } else {
+      try {
+        grnId = await prisma.$transaction(async tx => {
+          const grn = await this.createDraftInTx(tx, poId, { ...data, rejectionReason: data.rejectionReason ?? opts.rejectionReason }, { strict: true });
+          if (post) await this.approveInTx(tx, grn.id, opts.user, { rejectionReason: opts.rejectionReason });
+          return grn.id;
+        }, GRN_TX_OPTIONS);
+      } catch (err) {
+        // A concurrent request with the same key won the unique index (the
+        // error shape differs between drivers, so check for the winner).
+        const winner = key ? await this.findByIdempotencyKey(key, poId) : null;
+        if (!winner) throw err;
+        duplicate = true;
+        grnId = winner.id;
+      }
+    }
     const [grn, summary] = await Promise.all([
       prisma.goodsReceipt.findUniqueOrThrow({
         where: { id: grnId },
@@ -298,7 +411,7 @@ export class GRNService {
       }),
       this.getPOSummary(poId)
     ]);
-    return { grn: { ...grn, displayStatus: grnDisplayStatus(grn.status) }, summary };
+    return { grn: { ...grn, displayStatus: grnDisplayStatus(grn.status) }, summary, duplicate };
   }
 
   /**
@@ -323,11 +436,23 @@ export class GRNService {
     const po = fulfilment.po;
     const poLabel = po.poNumber || poId;
 
-    const blockReason = receiptBlockReason(po, fulfilment.fullyReceived);
-    if (blockReason) throw new AppError(`${blockReason} (status ${po.status})`, 409);
-
     if (!Array.isArray(data.items) || data.items.length === 0) {
+      const blockReason = receiptBlockReason(po, fulfilment.fullyReceived);
+      if (blockReason) throw new AppError(`${blockReason} (status ${po.status})`, 409);
       throw new AppError('Add at least one PO item to receive.', 400);
+    }
+
+    // ORDER lines need an open order balance; REPLACEMENT lines need goods
+    // the vendor owes as replacement (a separate obligation).
+    const lineType = (item: GRNLineInput): GRNReceiptType => normalizeReceiptType(item.receiptType ?? data.receiptType);
+    const types = new Set(data.items.map(lineType));
+    if (types.has('ORDER')) {
+      const blockReason = receiptBlockReason(po, fulfilment.fullyReceived);
+      if (blockReason) throw new AppError(`${blockReason} (status ${po.status})`, 409);
+    }
+    if (types.has('REPLACEMENT')) {
+      const blockReason = replacementBlockReason(po, fulfilment.replacementPending);
+      if (blockReason) throw new AppError(blockReason, 409);
     }
 
     if (data.vendorId && data.vendorId !== po.vendorId) {
@@ -406,16 +531,29 @@ export class GRNService {
         throw new AppError(`For "${label}", accepted + rejected must equal the received quantity.`, 400);
       }
 
-      if (seenLines.has(poItem.id)) {
+      const receiptType = lineType(item);
+      const lineKey = `${poItem.id}:${receiptType}`;
+      if (seenLines.has(lineKey)) {
         throw new AppError(`Duplicate line for "${label}". Enter each PO item once per GRN.`, 400);
       }
-      seenLines.add(poItem.id);
+      seenLines.add(lineKey);
 
       // Authoritative cap, computed under the locks above from persisted rows.
-      if (received > line.pendingQty + EPS) {
+      if (receiptType === 'ORDER' && received > line.pendingQty + EPS) {
         throw new AppError(
           `Received quantity cannot exceed pending quantity. "${label}": pending ${line.pendingQty} ${line.unit} ` +
-          `(ordered ${line.orderedQty}, already received ${line.receivedQty}), tried to receive ${received}.`, 400);
+          `(ordered ${line.orderedQty}, already delivered ${line.deliveredQty}), tried to receive ${received}.`, 400);
+      }
+      if (receiptType === 'REPLACEMENT' && received > line.replacementPendingQty + EPS) {
+        throw new AppError(
+          `Replacement quantity cannot exceed the replacement still owed. "${label}": ${line.replacementPendingQty} ${line.unit} ` +
+          `pending replacement, tried to receive ${received}.`, 400);
+      }
+
+      // Inspection: every rejected unit needs a reason (line or GRN level).
+      const rejectionReason = cleanText(item.rejectionReason, 300) || (rejected > EPS ? cleanText(data.rejectionReason, 300) : null);
+      if (opts.strict && rejected > EPS && !rejectionReason) {
+        throw new AppError(`Enter a rejection reason for the ${rejected} ${line.unit} of "${label}" rejected at inspection.`, 400);
       }
 
       purchaseLineTax(po.poItems, poItem.inventoryItemId, poItem.itemName || 'GRN line');
@@ -485,7 +623,10 @@ export class GRNService {
         expDate,
         lotNumber: assignedLotNumber,
         warehouseId: item.warehouseId,
-        binId: item.binId
+        binId: item.binId,
+        receiptType,
+        rejectionReason: rejected > EPS ? rejectionReason : null,
+        inspectionNotes: cleanText(item.inspectionNotes, 500)
       });
     }
 
@@ -497,7 +638,11 @@ export class GRNService {
         poId,
         vendorId: po.vendorId,
         ...(receivedAt ? { receivedAt } : {}),
-        receivedBy: data.receivedBy,
+        receivedBy: data.receivedBy || data.performedBy || null,
+        createdById: data.user?.userId || null,
+        vendorReference: cleanText(data.vendorReference, 100),
+        notes: cleanText(data.notes, 1000),
+        idempotencyKey: this.idempotencyKeyOf(data),
         freightCost: data.freightCost || 0,
         unloadingCost: data.unloadingCost || 0,
         status: 'PENDING',
@@ -530,7 +675,7 @@ export class GRNService {
 
       const grn = await tx.goodsReceipt.findUnique({
         where: { id: grnId },
-        include: { items: true, procurementOrder: { include: { poItems: true, vendor: { select: { state: true } } } } }
+        include: { items: true, procurementOrder: { include: { poItems: true, vendor: { select: { state: true, name: true } } } } }
       });
       if (!grn) throw new Error('GRN not found');
       if (grn.status === 'COMPLETED') throw new Error('GRN already approved');
@@ -542,9 +687,16 @@ export class GRNService {
       // their postings serialized, or both could complete and together push
       // received past what was ordered.
       await lockPOForReceipt(tx, grn.poId);
-      const currentPO = await tx.procurementOrder.findUniqueOrThrow({ where: { id: grn.poId }, select: { status: true, shortClosedAt: true } });
-      if (!isPOReceiptEligible(currentPO.status)) throw new AppError(`Cannot post a GRN for a PO in status ${currentPO.status}`, 409);
-      if (currentPO.shortClosedAt) throw new AppError('Cannot post a GRN for a short-closed Purchase Order.', 409);
+      const currentPO = await tx.procurementOrder.findUniqueOrThrow({ where: { id: grn.poId }, select: { status: true, shortClosedAt: true, poNumber: true } });
+      const hasOrderLines = grn.items.some(i => normalizeReceiptType(i.receiptType) === 'ORDER');
+      const hasReplacementLines = grn.items.some(i => normalizeReceiptType(i.receiptType) === 'REPLACEMENT');
+      if (hasOrderLines) {
+        if (!isPOReceiptEligible(currentPO.status)) throw new AppError(`Cannot post a GRN for a PO in status ${currentPO.status}`, 409);
+        if (currentPO.shortClosedAt) throw new AppError('Cannot post a GRN for a short-closed Purchase Order.', 409);
+      }
+      if (hasReplacementLines && (currentPO.status === 'CANCELLED' || currentPO.status === 'DRAFT')) {
+        throw new AppError(`Cannot post a replacement GRN for a PO in status ${currentPO.status}`, 409);
+      }
 
       // Full rejection: goods arrived but nothing was accepted. Finalized as
       // REJECTED with a mandatory reason — no inventory batch, stock
@@ -576,7 +728,11 @@ export class GRNService {
         });
         // Audit C-04: the return document is generated here, from this GRN's
         // own rejected quantities, in the same transaction.
-        await PurchaseService.createGrnRejectionReturn(tx, grnId, `GRN FULL REJECTION: ${reason}`);
+        // Delivered replacement units count against the replacement owed even
+        // when all of them were rejected again (they get their own return).
+        if (hasReplacementLines) await this.applyReplacementReceipt(tx, grn, user);
+        await PurchaseService.createGrnRejectionReturn(tx, grnId, `GRN FULL REJECTION: ${reason}`, user?.userId || null);
+        await syncPOReceiptState(tx, grn.poId);
         return rejected;
       }
       if (nothingAccepted) throw new Error('Nothing was received on this GRN — there is nothing to approve.');
@@ -589,19 +745,28 @@ export class GRNService {
       // is the last real gate before stock/ledger entries are made.
       {
         const prior = await computePOFulfilment(tx, grn.poId, { excludeGrnId: grnId });
-        const thisGrnByLine = new Map<string, number>();
+        const thisGrnByLine = new Map<string, { poItemId: string; type: GRNReceiptType; qty: number }>();
         for (const item of grn.items) {
           const poItem = resolvePOLine(grn.procurementOrder.poItems, item);
           if (!poItem) throw new AppError(`GRN line ${item.id} does not belong to Purchase Order ${grn.procurementOrder.poNumber || grn.poId}.`, 400);
-          thisGrnByLine.set(poItem.id, (thisGrnByLine.get(poItem.id) || 0) + (item.receivedQty || 0));
+          const type = normalizeReceiptType(item.receiptType);
+          const k = `${poItem.id}:${type}`;
+          const cur = thisGrnByLine.get(k) || { poItemId: poItem.id, type, qty: 0 };
+          cur.qty += item.receivedQty || 0;
+          thisGrnByLine.set(k, cur);
         }
-        for (const [poItemId, receiving] of thisGrnByLine) {
+        for (const { poItemId, type, qty: receiving } of thisGrnByLine.values()) {
           const line = prior!.lines.find(l => l.poItemId === poItemId)!;
-          if (receiving > line.pendingQty + EPS) {
+          if (type === 'ORDER' && receiving > line.pendingQty + EPS) {
             throw new AppError(
               `Received quantity cannot exceed pending quantity. Cannot post: "${line.itemName || poItemId}" would receive ${receiving} ` +
-              `but only ${line.pendingQty} ${line.unit} is pending (ordered ${line.orderedQty}, already received ${line.receivedQty}). ` +
+              `but only ${line.pendingQty} ${line.unit} is pending (ordered ${line.orderedQty}, already delivered ${line.deliveredQty}). ` +
               `Reduce this GRN's received quantity or cancel a duplicate GRN first.`, 400);
+          }
+          if (type === 'REPLACEMENT' && receiving > line.replacementPendingQty + EPS) {
+            throw new AppError(
+              `Replacement quantity cannot exceed the replacement still owed. Cannot post: "${line.itemName || poItemId}" would receive ${receiving} ` +
+              `but only ${line.replacementPendingQty} ${line.unit} of replacement is pending.`, 400);
           }
         }
       }
@@ -789,6 +954,7 @@ export class GRNService {
           }
         });
 
+        // Only ACCEPTED quantity enters stock; rejected units never do.
         await InventoryService.recordMovement(tx, {
           itemId: item.materialId!,
           type: 'PURCHASE_IN',
@@ -798,7 +964,10 @@ export class GRNService {
           warehouseId: item.warehouseId || undefined,
           batchId: lot.id,
           unitCost: unitCostPerStockUnit,
-          note: `GRN Approved & Synced: ${item.acceptedQty} ${item.unit} -> ${canonicalQty} ${invItemBefore.unit}`
+          userId: user?.userId || undefined,
+          note: `GRN ${grn.grnNumber || grnId} / PO ${currentPO.poNumber || grn.poId} / Vendor ${grn.procurementOrder.vendor?.name || grn.procurementOrder.vendorId}` +
+            `${normalizeReceiptType(item.receiptType) === 'REPLACEMENT' ? ' (replacement)' : ''}: accepted ${item.acceptedQty} ${item.unit}` +
+            `${canonicalQty !== item.acceptedQty ? ` -> ${canonicalQty} ${invItemBefore.unit}` : ''}`
         });
       }
 
@@ -845,6 +1014,11 @@ export class GRNService {
           // and Make Payment/outstanding using the full gross amount
           // instead of net-of-advance. See VendorInvoiceService.recognizeLiability.
           await VendorInvoiceService.recognizeLiability(tx, newInvoice.id);
+          // A replacement delivery on a PO already closed for payment raises
+          // a new, unpaid bill: reopen it to RECEIVED so payment can close it.
+          if (currentPO.status === 'CLOSED') {
+            await tx.procurementOrder.update({ where: { id: grn.poId }, data: { status: 'RECEIVED' } });
+          }
         }
       }
 
@@ -853,6 +1027,7 @@ export class GRNService {
       // pendingQty and PO status (PARTIALLY_RECEIVED / RECEIVED). Must run
       // before settleVendorOrders, which settles RECEIVED POs only.
       await tx.goodsReceipt.update({ where: { id: grnId }, data: { status: 'COMPLETED' } });
+      if (hasReplacementLines) await this.applyReplacementReceipt(tx, grn, user);
       await syncPOReceiptState(tx, grn.poId);
 
       // Settle against any available advance
@@ -861,14 +1036,20 @@ export class GRNService {
       // Audit C-04: rejected lines on a partially accepted GRN get their
       // return document server-side (quantity = rejectedQty, rate = GRN price).
       // Only QC-rejected goods: an undelivered balance stays pending on the PO.
-      await PurchaseService.createGrnRejectionReturn(tx, grnId, null);
+      const rejectionReturn = await PurchaseService.createGrnRejectionReturn(tx, grnId, null, user?.userId || null);
 
       await tx.auditLog.create({
          data: {
             module: 'GRN',
             action: 'APPROVE',
             recordId: grnId,
-            newValue: { status: 'COMPLETED', inventoryState: 'QC_HOLD' },
+            newValue: {
+              status: 'COMPLETED',
+              grnNumber: grn.grnNumber,
+              poNumber: currentPO.poNumber,
+              lines: grn.items.map(i => ({ poItemId: i.poItemId, receiptType: i.receiptType, received: i.receivedQty, accepted: i.acceptedQty, rejected: i.rejectedQty, rejectionReason: i.rejectionReason })),
+              purchaseReturnId: rejectionReturn?.id || null
+            },
             performedBy: user?.userId || 'SYSTEM'
          }
       });
@@ -880,6 +1061,62 @@ export class GRNService {
           items: { include: { inventoryItem: true } }
         }
       });
+    }
+  }
+
+  /**
+   * Allocate a posted REPLACEMENT GRN's delivered quantity to the rejected
+   * return lines that are waiting for replacement (oldest return first), and
+   * complete each return once every one of its lines is fully replaced.
+   * Runs inside the posting transaction, under the PO row locks.
+   */
+  private static async applyReplacementReceipt(tx: any, grn: any, user?: any) {
+    const replacementLines = grn.items.filter((i: any) => normalizeReceiptType(i.receiptType) === 'REPLACEMENT' && (i.receivedQty || 0) > 0);
+    if (!replacementLines.length) return;
+    const openReturns = await tx.purchaseReturn.findMany({
+      where: { procurementOrderId: grn.poId, returnSource: 'GRN_REJECTION', status: 'REPLACEMENT_PENDING' },
+      include: { items: true },
+      orderBy: { createdAt: 'asc' }
+    });
+    const poItems = grn.procurementOrder.poItems;
+    const touched = new Set<string>();
+    for (const line of replacementLines) {
+      const poItem = resolvePOLine(poItems, line);
+      if (!poItem) continue;
+      let left = Number(line.receivedQty) || 0;
+      for (const r of openReturns) {
+        for (const it of r.items) {
+          if (left <= EPS) break;
+          const itPoItem = it.poItemId || (it.materialId ? poItems.find((p: any) => p.inventoryItemId === it.materialId)?.id : null);
+          if (itPoItem !== poItem.id) continue;
+          const owed = (it.quantity || 0) - (it.replacementReceivedQty || 0);
+          if (owed <= EPS) continue;
+          const take = Math.min(owed, left);
+          it.replacementReceivedQty = Number(((it.replacementReceivedQty || 0) + take).toFixed(4));
+          await tx.purchaseReturnItem.update({ where: { id: it.id }, data: { replacementReceivedQty: it.replacementReceivedQty } });
+          left -= take;
+          touched.add(r.id);
+        }
+      }
+      if (left > EPS) {
+        throw new AppError(`Replacement quantity for "${(poItem as any).itemName || poItem.id}" exceeds the replacement still owed.`, 400);
+      }
+    }
+    for (const r of openReturns) {
+      if (!touched.has(r.id)) continue;
+      const fullyReplaced = r.items.every((it: any) => (it.quantity || 0) - (it.replacementReceivedQty || 0) <= EPS);
+      if (!fullyReplaced) continue;
+      const claimed = await tx.purchaseReturn.updateMany({ where: { id: r.id, status: 'REPLACEMENT_PENDING' }, data: { status: 'COMPLETED', completedAt: new Date() } });
+      if (claimed.count === 1) {
+        await writeAuditLog(tx, {
+          module: 'PURCHASE_RETURN',
+          action: 'STATUS_COMPLETED',
+          recordId: r.id,
+          oldValue: { status: 'REPLACEMENT_PENDING' },
+          newValue: { status: 'COMPLETED', resolution: 'REPLACEMENT', replacementGrnId: grn.id, replacementGrnNumber: grn.grnNumber },
+          actor: user ? { userId: user.userId, label: user.email || user.userId } : undefined
+        });
+      }
     }
   }
 

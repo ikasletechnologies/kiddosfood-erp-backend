@@ -498,6 +498,7 @@ model ProcurementOrderItem {
   inventoryItem    InventoryItem?   @relation(fields: [inventoryItemId], references: [id], onDelete: Cascade)
   procurementOrder ProcurementOrder @relation(fields: [poId], references: [id])
   grnItems         GoodsReceiptItem[]
+  returnItems     PurchaseReturnItem[]
 
   @@index([poId])
 }
@@ -518,6 +519,12 @@ model GoodsReceipt {
   rejectionReason  String?
   rejectedAt       DateTime?
   rejectedBy       String?
+  // Vendor delivery challan / invoice reference for this physical delivery.
+  vendorReference  String?
+  notes            String?
+  // Client-generated key: the same submission retried creates one GRN only.
+  idempotencyKey   String?            @unique
+  createdById      String?
   procurementOrder ProcurementOrder   @relation(fields: [poId], references: [id])
   vendor           Vendor?            @relation(fields: [vendorId], references: [id])
   items            GoodsReceiptItem[]
@@ -561,6 +568,12 @@ model GoodsReceiptItem {
   inspection          InspectionRecord?
   inventoryBatch      InventoryBatch?
   isBulk              Boolean           @default(false)
+  // ORDER = against the original PO quantity; REPLACEMENT = replacing goods
+  // rejected earlier (tracked separately so it never inflates the PO balance).
+  receiptType         String            @default("ORDER")
+  rejectionReason     String?
+  inspectionNotes     String?
+  returnItems         PurchaseReturnItem[]
   productBatch        ProductBatch?
 
   @@index([poItemId])
@@ -1936,6 +1949,17 @@ model PurchaseReturn {
   updatedAt          DateTime             @updatedAt
   /// Set only on server-generated GRN_REJECTION returns: at most one per GRN.
   goodsReceiptId     String?              @unique
+  // GRN-rejection return lifecycle (status: PENDING -> APPROVED ->
+  // RETURNED_TO_VENDOR -> VENDOR_ACKNOWLEDGED -> CREDIT_PENDING |
+  // REPLACEMENT_PENDING -> COMPLETED). Non-financial: rejected goods were never billed.
+  approvedAt           DateTime?
+  dispatchedAt         DateTime?
+  dispatchReference    String?
+  vendorAcknowledgedAt DateTime?
+  resolution           String?
+  creditNoteRef        String?
+  completedAt          DateTime?
+  createdById          String?
   procurementOrder   ProcurementOrder?    @relation(fields: [procurementOrderId], references: [id])
   goodsReceipt       GoodsReceipt?        @relation(fields: [goodsReceiptId], references: [id])
   vendor             Vendor               @relation(fields: [vendorId], references: [id])
@@ -1959,10 +1983,19 @@ model PurchaseReturnItem {
   inventoryBatchId String?
   baseQty          Float?
   unitCost         Float?
+  poItemId               String?
+  grnItemId              String?
+  reason                 String?
+  // Replacement units received against this rejected line (REPLACEMENT resolution).
+  replacementReceivedQty Float           @default(0)
+  poItem                 ProcurementOrderItem? @relation(fields: [poItemId], references: [id], onDelete: SetNull)
+  grnItem                GoodsReceiptItem?     @relation(fields: [grnItemId], references: [id], onDelete: SetNull)
   return           PurchaseReturn  @relation(fields: [returnId], references: [id])
   inventoryBatch   InventoryBatch? @relation(fields: [inventoryBatchId], references: [id])
 
   @@index([inventoryBatchId])
+  @@index([poItemId])
+  @@index([grnItemId])
 }
 
 model ActivityLog {
