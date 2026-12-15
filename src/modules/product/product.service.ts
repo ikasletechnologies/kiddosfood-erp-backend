@@ -3,6 +3,9 @@ import prisma from '../../lib/prisma';
 import { ItemCategory, ProductType } from '@prisma/client';
 import { FranchiseService } from '../franchise/franchise.service';
 import { PRICED, resolveSellingPrices } from '../../utils/selling-price.util';
+import { ProductPricingService } from '../sales/product-pricing.service';
+import { mergePricing, readPricing } from '../sales/sku-price-fields';
+import { FinishedGoodImportRow, importRowPrices, isSameImportedProduct, skuCandidate } from './finished-goods-import';
 
 // Thrown when a Product.sku collides with an existing row — distinguished
 // from other failures so callers (single create + bulk import) can report a
@@ -353,67 +356,93 @@ export class ProductService {
   }
 
   /**
-   * Bulk-create Finished Good catalog entries (e.g. from an Excel import).
-   * Each row becomes its own Product + synced HQ InventoryItem via the same
-   * create() path above — no STOCK is ever created here (currentStock
-   * stays 0; that only ever comes from PO -> GRN or an explicit opening/
-   * adjustment), this only builds the master/catalog. sellingPrice sets
-   * Product.basePrice — a separate concept from stock qty, and the only
-   * thing POS actually reads for the price it shows; omit it and the
-   * product is created at ₹0 (importable now, priced before going live).
-   * A per-row failure (duplicate SKU or anything else) is collected and
-   * reported, never aborts the rest of the batch.
+   * Import Finished Goods from a price list (Excel/CSV). A row that matches an
+   * existing product (same name, category and pack size) updates its prices;
+   * any other row creates a new Product + synced HQ InventoryItem through
+   * create(). No STOCK is ever created here (currentStock stays 0).
+   *
+   * Prices are saved through Set Price (ProductPricingService.setPrices), so
+   * the import follows the same rounding, below-cost guard and price history.
+   * A blank price cell leaves the saved price as it is. A per-row failure is
+   * collected and reported, never aborts the rest of the batch.
    */
-  static async bulkCreateFinishedGoods(rows: Array<{
-    category?: string;
-    name: string;
-    size?: string;
-    unit?: string;
-    gstPercent?: number;
-    sellingPrice?: number;
-  }>) {
-    const created: Array<{ id: string; name: string; sku: string | null }> = [];
+  static async bulkCreateFinishedGoods(
+    rows: FinishedGoodImportRow[],
+    user: { userId?: string; role?: string; franchiseId?: string | null } | null | undefined,
+    options: { channelPricesIncludeGst?: boolean } = {},
+  ) {
+    type Saved = { id: string; name: string; sku: string | null };
+    const created: Saved[] = [];
+    const updated: Saved[] = [];
     const duplicates: Array<{ name: string; sku: string; reason: string }> = [];
     const invalid: Array<{ name: string; reason: string }> = [];
 
     for (const row of rows) {
-      const name = (row.name || '').trim();
+      const name = String(row.name || '').trim();
       if (!name) {
-        invalid.push({ name: row.name || '', reason: 'Missing name' });
+        invalid.push({ name: '', reason: 'Missing name' });
         continue;
       }
 
       const sizeUnit = row.size ? `${row.size}${row.unit || ''}` : '';
-      const sku = generateSku('FINISHED_GOOD', name, sizeUnit);
-      const gstPercent = row.gstPercent !== undefined && row.gstPercent !== null && !isNaN(Number(row.gstPercent))
-        ? Number(row.gstPercent)
-        : 5;
-      const sellingPrice = row.sellingPrice !== undefined && row.sellingPrice !== null && !isNaN(Number(row.sellingPrice))
-        ? Number(row.sellingPrice)
-        : 0;
+      const baseSku = generateSku('FINISHED_GOOD', name, sizeUnit);
 
       try {
-        const product = await this.create({
+        // The SKU only carries 4 letters of the name, so different products can
+        // land on the same one. Step to the next free number (FG-KARU2-500G)
+        // unless the SKU already holds this very product.
+        let sku = baseSku;
+        let existing: Awaited<ReturnType<typeof prisma.product.findUnique>> = null;
+        for (let n = 1; ; n++) {
+          sku = skuCandidate(baseSku, sizeUnit, n);
+          existing = await prisma.product.findUnique({ where: { sku } });
+          if (!existing || isSameImportedProduct(existing, { name, category: row.category })) break;
+        }
+
+        const fileGst = Number(row.gstPercent) > 0 ? Number(row.gstPercent) : undefined;
+        const taxPercent = fileGst ?? existing?.taxPercent ?? 5;
+        const prices = importRowPrices(row, taxPercent, !!options.channelPricesIncludeGst);
+        // Reject a bad price before anything is created for the row.
+        mergePricing(readPricing({}), prices, false, taxPercent);
+
+        const product = existing ?? await this.create({
           name,
           sku,
-          basePrice: sellingPrice,
+          basePrice: prices.customerPrice ?? 0,
           category: row.category || null,
-          taxPercent: gstPercent,
+          taxPercent,
           productType: ProductType.FINISHED_GOOD,
           isVeg: true,
           is_menu_item: true,
         });
-        created.push({ id: product.id, name: product.name, sku: product.sku });
-      } catch (error: any) {
-        if (error instanceof DuplicateProductError) {
-          duplicates.push({ name, sku, reason: error.message });
-        } else {
-          invalid.push({ name, reason: error?.message || 'Unknown error' });
+
+        let changed = false;
+        const gstChanged = !!existing && fileGst !== undefined && fileGst !== existing.taxPercent;
+        if (Object.keys(prices).length || gstChanged) {
+          let item = await resolveSkuPriceMaster(prisma, sku);
+          if (!item) {
+            await this.update(product.id, {}); // recreates the missing HQ stock item
+            item = await resolveSkuPriceMaster(prisma, sku);
+          }
+          if (!item) throw new Error('No HQ stock item found for this product');
+          const saved = await ProductPricingService.setPrices(item.id, {
+            ...prices,
+            ...(gstChanged ? { taxPercent: fileGst } : {}),
+            reason: 'Finished goods import',
+          }, user);
+          changed = saved.changed;
         }
+
+        const summary = { id: product.id, name: product.name, sku: product.sku };
+        if (!existing) created.push(summary);
+        else if (changed) updated.push(summary);
+        else duplicates.push({ name, sku, reason: 'Already up to date' });
+      } catch (error: any) {
+        invalid.push({ name: sizeUnit ? `${name} ${sizeUnit}` : name, reason: error?.message || 'Unknown error' });
       }
     }
 
-    return { success: created.length, created, duplicates, invalid };
+    return { success: created.length, created, updated, duplicates, invalid };
   }
 
   static async getById(id: string) {

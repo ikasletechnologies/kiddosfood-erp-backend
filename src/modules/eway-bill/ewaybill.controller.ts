@@ -1,4 +1,4 @@
-import { fynamics } from './fynamics.client';
+import { ewbGateway } from './eway-gateway';
 import { Request, Response, NextFunction } from 'express';
 import { EWayBillService } from './ewaybill.service';
 import {
@@ -25,7 +25,9 @@ export class EWayBillController {
     vehicleUpdateReasons: VEHICLE_UPDATE_REASONS,
     extensionReasons: EXTENSION_REASONS,
     threshold: EWB_THRESHOLD,
-    generationAvailable: fynamics.configured(),
+    generationAvailable: ewbGateway().configured(),
+    generationTestMode: ewbGateway().testMode,
+    generationMessage: ewbGateway().configurationMessage(),
     consignor: await EWayBillService.consignorDefaults(),
   }));
 

@@ -29,7 +29,11 @@ export class FynamicsClient {
   private gateway?: {token:string; until:number};
   private taxpayer?: {token:string; sek:string; until:number};
   private pending?: Promise<void>;
+  readonly id = 'FYNAMICS_STAGING';
+  readonly label = 'Fynamics staging';
+  readonly testMode = true;
   constructor(private env: NodeJS.ProcessEnv = process.env, private http: typeof fetch = fetch) {}
+  taxpayerGstin() { return this.env.FYNAMICS_GSTIN || ''; }
   configured() { return ['FYNAMICS_BASE_URL','FYNAMICS_CLIENT_ID','FYNAMICS_CLIENT_SECRET','FYNAMICS_GSTIN','FYNAMICS_EWAY_USERNAME','FYNAMICS_EWAY_PASSWORD'].every(k=>!!this.env[k]) && this.env.FYNAMICS_BASE_URL === 'https://staging.fynamics.co.in/api'; }
   configurationMessage() {
     const missing = ['FYNAMICS_BASE_URL','FYNAMICS_CLIENT_ID','FYNAMICS_CLIENT_SECRET','FYNAMICS_GSTIN','FYNAMICS_EWAY_USERNAME','FYNAMICS_EWAY_PASSWORD'].filter(key => !this.env[key]);

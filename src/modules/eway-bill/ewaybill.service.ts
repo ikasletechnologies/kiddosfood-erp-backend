@@ -1,4 +1,6 @@
-import { fynamics, FynamicsError, mapFynamicsDraft } from './fynamics.client';
+import { FynamicsError as EwbProviderError, mapFynamicsDraft as mapDraft } from './fynamics.client';
+import { PerioneError } from './perione.client';
+import { ewbGateway } from './eway-gateway';
 import { InvoiceEwbSource } from './invoice-source';
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
@@ -16,7 +18,8 @@ import {
   isValidUqc,
 } from './ewaybill.constants';
 
-// Drafts are generated through the enhanced Fynamics staging API.
+// Drafts are generated through the configured e-way bill API provider
+// (see eway-gateway.ts).
 // PROCESSING also represents an uncertain outcome pending provider reconciliation.
 // Historical portal-issued records keep their original stored numbers and dates.
 
@@ -40,6 +43,7 @@ const VEHICLE_RE = [
 
 const IST_OFFSET_MS = 330 * 60 * 1000;
 const HOUR_MS = 60 * 60 * 1000;
+const RECONCILE_WAIT_MS = 5 * 60 * 1000;
 
 const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
@@ -544,33 +548,35 @@ export class EWayBillService {
       if(!mapping.payload.actToStateCode && !row.actToStateCode) errors.push('Confirm the actual ship-to state.');
       if(row.docType==='OTH' && row.subSupplyDesc==='Verify source type') errors.push('Confirm the source transaction classification.');
     }
-    return {valid:errors.length===0,errors,warnings:context.mapping?.warnings || [],generationAvailable:fynamics.configured(),message:fynamics.configured()?'Draft validation complete. Submit to generate through Fynamics staging.':fynamics.configurationMessage()};
+    return {valid:errors.length===0,errors,warnings:context.mapping?.warnings || [],generationAvailable:ewbGateway().configured(),message:ewbGateway().configurationMessage()};
   }
 
   static async submit(user: TokenPayload,id:string) {
     const initial=await this.load(user,id);
     if(initial.status === 'GENERATED') return this.getById(user,id);
-    fynamics.assertConfigured(initial.fromGstin);
+    const gateway=ewbGateway();
+    const ownGstin=this.ownGstin(initial);
+    gateway.assertConfigured(ownGstin);
     if(initial.status === 'PROCESSING') throw new AppError('Generation is processing or awaiting reconciliation. Use reconcile; do not resubmit.',409);
     if(!['DRAFT','FAILED'].includes(initial.status)) throw new AppError('This E-Way Bill cannot be generated',409);
     const validation=await this.validateDraft(user,id);
     if(!validation.valid) throw new AppError(validation.errors.join('\n'),422);
-    await fynamics.ready(initial.fromGstin);
+    await gateway.ready(ownGstin);
     const row=await prisma.$transaction(async(tx:any)=>{
       await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext('EWB_SOURCE_WRITE'))::text`;
       const fresh=await tx.eWayBill.findUnique({where:{id},include:{items:true}});
       if(!fresh || !['DRAFT','FAILED'].includes(fresh.status) || fresh.updatedAt.getTime() !== initial.updatedAt.getTime()) throw new AppError('Draft changed or generation already started. Reload the record.',409);
       const context=await this.sourceContext(user,fresh.sourceType,fresh.sourceId,tx);
       await this.assertNoDuplicate(fresh,id,tx,context.aliases);
-      await tx.eWayBill.update({where:{id},data:{status:'PROCESSING',provider:'FYNAMICS_STAGING',generatorGstin:initial.fromGstin,generationError:null}});
+      await tx.eWayBill.update({where:{id},data:{status:'PROCESSING',provider:gateway.id,generatorGstin:gateway.taxpayerGstin(),generationError:null}});
       return fresh;
     });
     let result;
-    try { result=await fynamics.generate(mapFynamicsDraft(row)); }
+    try { result=await gateway.generate(mapDraft(row)); }
     catch(e) {
-      const uncertain=!(e instanceof FynamicsError) || e.uncertain;
-      await prisma.eWayBill.update({where:{id},data:{status:uncertain?'PROCESSING':'FAILED',generationError:e instanceof FynamicsError?e.message:'Generation result unknown; reconcile before retrying.'}});
-      throw e instanceof FynamicsError?e:new AppError('Generation result unknown; reconcile before retrying.',503);
+      const uncertain=!(e instanceof EwbProviderError) || e.uncertain;
+      await prisma.eWayBill.update({where:{id},data:{status:uncertain?'PROCESSING':'FAILED',generationError:e instanceof EwbProviderError?e.message:'Generation result unknown; reconcile before retrying.'}});
+      throw e instanceof EwbProviderError?e:new AppError('Generation result unknown; reconcile before retrying.',503);
     }
     // Keep PROCESSING if persistence fails after provider success: never resubmit.
     await prisma.eWayBill.update({where:{id},data:{...result,status:'GENERATED',generationError:null}});
@@ -579,12 +585,50 @@ export class EWayBillService {
 
   static async reconcile(user:TokenPayload,id:string) {
     const row=await this.load(user,id);
-    if(row.status === 'GENERATED') return this.getById(user,id);
+    if(row.status === 'GENERATED') return this.syncIssued(user,row);
     if(row.status !== 'PROCESSING') throw new AppError('Only an uncertain processing request needs reconciliation',409);
-    await fynamics.ready(row.fromGstin);
-    const result=await fynamics.reconcile(row.docType,row.docNo);
+    const gateway=this.gatewayFor(row);
+    await gateway.ready(this.ownGstin(row));
+    let result;
+    try { result=await gateway.reconcile(row.docType,row.docNo); }
+    catch(e) {
+      // The portal has no bill for this document, and it refuses a second one for
+      // the same document number, so the draft can safely be generated again.
+      if(!(e instanceof PerioneError) || e.kind !== 'NOT_FOUND') throw e;
+      if(Date.now()-row.updatedAt.getTime() < RECONCILE_WAIT_MS) throw new AppError('No E-Way Bill found on the portal yet. Check again in a few minutes.',409);
+      await prisma.eWayBill.updateMany({where:{id,status:'PROCESSING'},data:{status:'FAILED',generationError:'No E-Way Bill was generated for this document. You can try again.'}});
+      return this.getById(user,id);
+    }
     await prisma.eWayBill.update({where:{id},data:{...result,status:'GENERATED',generationError:null}});
     return this.getById(user,id);
+  }
+
+  /** Our side of the movement: the consignee for inward supplies, else the consignor. */
+  private static ownGstin(row:{supplyType:string;fromGstin:string;toGstin:string}) { return row.supplyType === 'I' ? row.toGstin : row.fromGstin; }
+
+  /** The active provider, only if it is the one (and the taxpayer) that issued this record. */
+  private static gatewayFor(row:{provider:string|null;generatorGstin:string|null}) {
+    const gateway=ewbGateway();
+    if(row.provider !== gateway.id || row.generatorGstin !== gateway.taxpayerGstin()) throw new AppError('This E-Way Bill was issued through a different provider setup ('+(row.provider || 'none')+'). Use the e-way bill portal for it.',409);
+    return gateway;
+  }
+
+  /** For a provider-issued bill, the API to change it on the portal; null for old manually recorded bills. */
+  private static async issuedLifecycle(row:any) {
+    if(!row.provider) return null;
+    const gateway=this.gatewayFor(row);
+    if(!gateway.lifecycle) throw new AppError('Use the authorised provider portal for this operation; ERP provider lifecycle integration is not configured.',409);
+    await gateway.ready(this.ownGstin(row));
+    return gateway.lifecycle;
+  }
+
+  /** Copies the portal's current state (cancelled, validity) onto an issued record. */
+  private static async syncIssued(user:TokenPayload,row:any) {
+    const portal=await this.issuedLifecycle(row);
+    if(!portal) return this.getById(user,row.id);
+    const details=await portal.details(row.ewbNumber);
+    await prisma.eWayBill.update({where:{id:row.id},data:details.cancelled?{status:'CANCELLED',cancelledAt:row.cancelledAt || new Date()}:details.validUntil?{validUntil:details.validUntil}:{}});
+    return this.getById(user,row.id);
   }
 
   // ── Writes ──────────────────────────────────────────────────────────────
@@ -636,8 +680,10 @@ export class EWayBillService {
 
   static async remove(user: TokenPayload, id: string) {
     const row = await this.load(user, id);
-    if (!['DRAFT','FAILED'].includes(row.status)) throw new AppError('Only draft E-Way Bills can be deleted — cancel a generated one instead', 409);
-    const removed=await prisma.eWayBill.deleteMany({ where: { id, status:{in:['DRAFT','FAILED']} } });
+    // Sandbox bills are tests; they must not block the real one for the same invoice.
+    const test = row.provider === 'PERIONE_SANDBOX';
+    if (!test && !['DRAFT','FAILED'].includes(row.status)) throw new AppError('Only draft E-Way Bills can be deleted — cancel a generated one instead', 409);
+    const removed=await prisma.eWayBill.deleteMany({ where: { id, ...(test?{}:{status:{in:['DRAFT','FAILED']}}) } });
     if(!removed.count) throw new AppError('Draft is processing or no longer editable',409);
     return { success: true };
   }
@@ -649,7 +695,6 @@ export class EWayBillService {
 
   static async updateVehicle(user: TokenPayload, id: string, body: any) {
     const row = await this.load(user, id);
-    if(row.provider) throw new AppError('Use the authorised provider portal for this operation; ERP provider lifecycle integration is not configured.',409);
     if (row.status !== 'GENERATED') throw new AppError('Vehicle can only be updated on a generated E-Way Bill', 409);
     if (row.validUntil && row.validUntil.getTime() < Date.now()) throw new AppError('E-Way Bill has expired — extend its validity first', 409);
     const reasonCode = String(body.reasonCode || '');
@@ -670,6 +715,11 @@ export class EWayBillService {
     if (!INDIAN_GST_STATE_MAP[String(fromStateCode).padStart(2, '0')]) throw new AppError('Current state is required', 422);
 
     const transDocDate = body.transDocDate ? new Date(body.transDocDate) : null;
+    const portal = await this.issuedLifecycle(row);
+    const confirmedByPortal = await portal?.updateVehicle({
+      ewbNumber: row.ewbNumber!, transMode, vehicleNo, transDocNo: body.transDocNo || null, transDocDate, fromPlace, fromStateCode,
+      reasonCode, remarks: String(body.reasonRemarks || '').trim() || VEHICLE_UPDATE_REASONS[reasonCode],
+    });
     const firstPartB = !row.vehicleNo && !row.transDocNo;
     await prisma.$transaction([
       prisma.eWayBillVehicleUpdate.create({
@@ -683,7 +733,8 @@ export class EWayBillService {
         data: {
           vehicleNo, transMode, transDocNo: body.transDocNo || row.transDocNo, transDocDate: transDocDate || row.transDocDate,
           // Validity starts when Part B is first entered on a Part-A-only slip.
-          ...(firstPartB && !row.validUntil ? { validUntil: computeValidUntil(new Date(), row.transDistance, row.vehicleType) } : {}),
+          ...(confirmedByPortal?.validUntil ? { validUntil: confirmedByPortal.validUntil }
+            : !portal && firstPartB && !row.validUntil ? { validUntil: computeValidUntil(new Date(), row.transDistance, row.vehicleType) } : {}),
         },
       }),
     ]);
@@ -694,7 +745,6 @@ export class EWayBillService {
   // new validity is computed from now over the remaining distance.
   static async extendValidity(user: TokenPayload, id: string, body: any) {
     const row = await this.load(user, id);
-    if(row.provider) throw new AppError('Use the authorised provider portal for this operation; ERP provider lifecycle integration is not configured.',409);
     if (row.status !== 'GENERATED' || !row.validUntil) throw new AppError('Only a generated E-Way Bill with a validity period can be extended', 409);
     const now = Date.now();
     const exp = row.validUntil.getTime();
@@ -709,7 +759,16 @@ export class EWayBillService {
     const fromStateCode = Number(body.fromStateCode);
     if (!fromPlace || !INDIAN_GST_STATE_MAP[String(fromStateCode).padStart(2, '0')]) throw new AppError('Current place and state are required', 422);
 
-    const validUntil = computeValidUntil(new Date(), remainingKm, row.vehicleType);
+    const portal = await this.issuedLifecycle(row);
+    const fromPincode = String(body.fromPincode || '').trim();
+    if (portal && !PINCODE_RE.test(fromPincode)) throw new AppError('Current pincode is required', 422);
+    const confirmedByPortal = await portal?.extend({
+      ewbNumber: row.ewbNumber!, transMode: row.transMode || '1', vehicleNo: row.vehicleNo, transDocNo: row.transDocNo, transDocDate: row.transDocDate,
+      fromPlace, fromStateCode, fromPincode, remainingKm, reasonCode, remarks: String(body.reasonRemarks || '').trim() || EXTENSION_REASONS[reasonCode],
+    });
+    const validUntil = confirmedByPortal
+      ? confirmedByPortal.validUntil ?? (await portal!.details(row.ewbNumber!)).validUntil ?? row.validUntil
+      : computeValidUntil(new Date(), remainingKm, row.vehicleType);
     await prisma.$transaction([
       prisma.eWayBillVehicleUpdate.create({
         data: {
@@ -724,7 +783,6 @@ export class EWayBillService {
 
   static async cancel(user: TokenPayload, id: string, body: { reasonCode?: string; remarks?: string }) {
     const row = await this.load(user, id);
-    if(row.provider) throw new AppError('Use the authorised provider portal for this operation; ERP provider lifecycle integration is not configured.',409);
     if (row.status !== 'GENERATED') throw new AppError('Only a generated E-Way Bill can be cancelled (delete drafts instead)', 409);
     if (row.ewbDate && Date.now() - row.ewbDate.getTime() > 24 * HOUR_MS) {
       throw new AppError('E-Way Bill can only be cancelled within 24 hours of generation', 409);
@@ -732,6 +790,8 @@ export class EWayBillService {
     const reasonCode = String(body.reasonCode || '');
     if (!CANCEL_REASONS[reasonCode]) throw new AppError('Select a cancellation reason', 422);
     if (reasonCode === '4' && !String(body.remarks || '').trim()) throw new AppError('Remarks are required when reason is Others', 422);
+    const portal = await this.issuedLifecycle(row);
+    await portal?.cancel({ ewbNumber: row.ewbNumber!, reasonCode, remarks: String(body.remarks || '').trim() || CANCEL_REASONS[reasonCode] });
     await prisma.eWayBill.update({
       where: { id },
       data: { status: 'CANCELLED', cancelReason: reasonCode, cancelRemarks: body.remarks || null, cancelledAt: new Date() },

@@ -82,9 +82,10 @@ export class ProductController {
 
   /**
    * POST /api/products/bulk-import
-   * Body: { rows: Array<{ category?, name, size?, unit?, gstPercent? }> }
-   * Creates Finished Good catalog entries only — no stock. Never aborts on
-   * a single bad row; returns per-row success/duplicate/invalid buckets.
+   * Body: { rows: FinishedGoodImportRow[], channelPricesIncludeGst?: boolean }
+   * Creates new Finished Goods and updates the prices of existing ones — no
+   * stock. Never aborts on a single bad row; returns per-row
+   * created/updated/duplicate (nothing changed)/invalid buckets.
    */
   static async bulkImport(req: Request, res: Response) {
     try {
@@ -92,7 +93,9 @@ export class ProductController {
       if (!Array.isArray(rows) || rows.length === 0) {
         return res.status(400).json({ error: 'rows must be a non-empty array' });
       }
-      const result = await ProductService.bulkCreateFinishedGoods(rows);
+      const result = await ProductService.bulkCreateFinishedGoods(rows, (req as any).user, {
+        channelPricesIncludeGst: req.body?.channelPricesIncludeGst === true,
+      });
       res.json(result);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
