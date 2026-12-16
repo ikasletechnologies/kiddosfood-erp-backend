@@ -173,7 +173,7 @@ import { AccountService } from './account.service';
 import { POSService } from '../pos/pos.service';
 import { FranchiseService } from '../franchise/franchise.service';
 import { InventoryService } from '../inventory/inventory.service';
-import { LotPricingService } from '../sales/lot-pricing.service';
+import { LotPricingService, scopeWhere } from '../sales/lot-pricing.service';
 import { assertChallanQuantities, challanIssueRefs } from '../sales/stock-issue.util';
 import { FranchiseOrder, ItemCategory, PaymentMode, LedgerType, FranchiseLedgerRefType } from '@prisma/client';
 import { PaymentValidationError } from '../../utils/errors';
@@ -3295,8 +3295,10 @@ export class FinanceService {
         await syncFranchiseOrderPaid(tx, fOrder.id);
 
         try {
-          SocketService.io.emit('franchise-order-updated', {
+          SocketService.notify('franchise-order-updated', fOrder.franchiseId, {
             id: fOrder.id,
+            orderNumber: fOrder.orderNumber,
+            franchiseId: fOrder.franchiseId,
             status: 'APPROVED',
             totalAmount: newTotal,
           });
@@ -4583,6 +4585,11 @@ export class FinanceService {
     const targetPartyName = (filters.partyName || filters.search || '').trim();
     const { start, end } = parseInclusiveDates(startDate, endDate);
 
+    // A branch sees the parties and money of its own sales. Vendors, and what
+    // other franchises owe, are HQ's.
+    const hq = await FranchiseService.getHqFranchiseOrNull();
+    const branchId = franchiseId && franchiseId !== hq?.id ? franchiseId : null;
+
     // Fetch all customers, dealers, vendors, and franchises for dropdown & identification
     const [customersList, dealersList, vendorsList, franchisesList] = await Promise.all([
       prisma.customer.findMany({
@@ -4594,9 +4601,11 @@ export class FinanceService {
         select: { id: true, name: true, phone: true }
       }),
       prisma.vendor.findMany({
+        where: branchId ? { id: { in: [] } } : {},
         select: { id: true, name: true, contact: true }
       }),
       prisma.franchise.findMany({
+        where: branchId ? { id: branchId } : {},
         select: { id: true, name: true, contactNum: true }
       })
     ]);
@@ -4794,7 +4803,8 @@ export class FinanceService {
         }
 
         if (ledgers.length > 0) {
-          for (const l of ledgers) {
+          // The opening balance is already the first row above.
+          for (const l of ledgers.filter(l => l.referenceType !== 'OPENING_BALANCE' || openingBal === 0)) {
             rawTxns.push({
               date: l.createdAt,
               txnType: l.referenceType === 'SALE' ? 'POS Sale' : l.referenceType === 'OPENING_BALANCE' ? 'Opening Balance' : l.referenceType === 'ADJUSTMENT' ? 'Reversal' : l.referenceType === 'RETURN' ? 'Sales Return' : 'Payment-In',
@@ -4904,7 +4914,8 @@ export class FinanceService {
         }
 
         if (ledgers.length > 0) {
-          for (const l of ledgers) {
+          // The opening balance is already the first row above.
+          for (const l of ledgers.filter(l => l.referenceType !== 'OPENING_BALANCE' || openingBal === 0)) {
             const isCredit = l.type === 'CREDIT';
             const isDebit = l.type === 'DEBIT';
             rawTxns.push({
@@ -5019,7 +5030,7 @@ export class FinanceService {
       // If no party selected, aggregate from all recent transactions across the system
       const [vendorInvoices, vendorPayments, posOrders, posPayments] = await Promise.all([
         prisma.vendorInvoice.findMany({
-          where: { ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) },
+          where: { ...(branchId ? { id: { in: [] } } : {}), ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) },
           include: { vendor: true },
           take: 50,
           orderBy: { createdAt: 'desc' }
@@ -5028,6 +5039,7 @@ export class FinanceService {
           where: {
             isCancelled: false,
             status: { in: ['SUCCESS', 'PAID'] },
+            ...(franchiseId ? { OR: [{ order: { franchiseId } }, { allocations: { some: { invoice: { order: { franchiseId } } } } }, { orderId: null, account: { franchiseId } }] } : {}),
             ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {})
           },
           take: 50,
@@ -5036,6 +5048,7 @@ export class FinanceService {
         prisma.order.findMany({
           where: {
             status: { not: 'CANCELLED' },
+            ...(franchiseId ? { franchiseId } : {}),
             ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {})
           },
           take: 50,
@@ -5044,6 +5057,7 @@ export class FinanceService {
         prisma.procurementOrder.findMany({
           where: {
             status: { not: 'CANCELLED' },
+            ...(branchId ? { id: { in: [] } } : {}),
             ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {})
           },
           include: { vendor: true },
@@ -5105,7 +5119,8 @@ export class FinanceService {
     let totalPurchase = 0;
     let totalMoneyIn = 0;
     let totalMoneyOut = 0;
-    let runningBalance = openingBal;
+    // The opening balance is the first transaction, so the total starts at zero.
+    let runningBalance = 0;
 
     const transactions = rawTxns.map(t => {
       if (accountingType === 'RECEIVABLE') {
@@ -5342,7 +5357,7 @@ export class FinanceService {
     const invoices = await prisma.vendorInvoice.findMany({
       where: {
         status: { in: ['PAID', 'PENDING'] },
-        ...(franchiseId ? { warehouse: { franchiseId } } : {}),
+        ...(franchiseId ? { warehouse: { primaryForFranchises: { some: { id: franchiseId } } } } : {}),
         ...billDateFilter
       },
       include: { 
@@ -5877,7 +5892,7 @@ export class FinanceService {
         }
       }),
       prisma.inventoryItem.findMany({
-        where: franchiseId ? { OR: [{ franchiseId }, { franchiseId: null }] } : {}
+        where: franchiseId ? await scopeWhere(prisma, franchiseId) : {}
       }),
       prisma.product.findMany(),
       prisma.stockMovement.findMany({
@@ -6152,7 +6167,7 @@ export class FinanceService {
         }
       }),
       prisma.inventoryItem.findMany({
-        where: franchiseId ? { OR: [{ franchiseId }, { franchiseId: null }] } : {}
+        where: franchiseId ? await scopeWhere(prisma, franchiseId) : {}
       }),
       prisma.product.findMany({
         where: { isActive: true },
@@ -6371,10 +6386,7 @@ export class FinanceService {
 
     const itemWhere: any = { isActive: true };
     if (franchiseId) {
-      itemWhere.OR = [
-        { franchiseId },
-        { franchiseId: null }
-      ];
+      Object.assign(itemWhere, await scopeWhere(prisma, franchiseId));
     }
     if (itemId) {
       itemWhere.id = itemId;
@@ -7683,10 +7695,7 @@ export class FinanceService {
 
     const where: any = { isActive: true };
     if (franchiseId) {
-      where.OR = [
-        { franchiseId },
-        { franchiseId: null }
-      ];
+      Object.assign(where, await scopeWhere(prisma, franchiseId));
     }
     if (category && category !== 'ALL' && category !== '') {
       where.category = category.toUpperCase();

@@ -7,6 +7,7 @@ import { businessDayRangeFilter } from '../../utils/business-date.util';
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { assertCanActOnFranchise, isSuperAdmin } from '../../utils/ownership.util';
+import { assertOwns } from '../../middleware/branch-scope.middleware';
 
 export class FinanceController {
   static async getPL(req: Request, res: Response) {
@@ -546,6 +547,10 @@ export class FinanceController {
       const inv = await prisma.invoice.findUnique({ where: { id }, select: { order: { select: { franchiseId: true } } } });
       if (!inv) throw new AppError('Invoice not found', 404);
       await assertCanActOnFranchise(user, inv.order?.franchiseId, 'invoice');
+    }
+    const party = String(body.entityType || '').toUpperCase();
+    if (typeof body.entityId === 'string' && body.entityId && (party === 'CUSTOMER' || party === 'DEALER')) {
+      await assertOwns(user, party === 'DEALER' ? 'dealer' : 'customer', body.entityId);
     }
     if (typeof body.vendorInvoiceId === 'string') {
       const vInv = await prisma.vendorInvoice.findUnique({ where: { id: body.vendorInvoiceId }, select: { procurementOrder: { select: { franchiseId: true } } } });

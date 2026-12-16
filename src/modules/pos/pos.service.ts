@@ -212,7 +212,7 @@ export class POSService {
         });
 
         try {
-          SocketService.io.emit('new-order', updatedOrder);
+          SocketService.notify('new-order', updatedOrder.franchiseId, updatedOrder);
         } catch (err) {
           console.error('[Socket] Failed to emit new-order', err);
         }
@@ -287,7 +287,7 @@ export class POSService {
     });
 
     try {
-      SocketService.io.emit('order-updated', order);
+      SocketService.notify('order-updated', order.franchiseId, order);
     } catch (err) {
       console.error('[Socket] Failed to emit order-updated', err);
     }
@@ -908,7 +908,7 @@ export class POSService {
     });
 
     try {
-      SocketService.io.emit('new-order', result);
+      SocketService.notify('new-order', result.franchiseId, result);
     } catch (err) {
       console.error('[Socket] Failed to emit new-order (legacy)', err);
     }

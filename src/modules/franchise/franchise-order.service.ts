@@ -537,7 +537,7 @@ export class FranchiseOrderService {
 
       // 5. Real-time Notification
       try {
-        SocketService.io.emit('new-franchise-order', order);
+        SocketService.notify('new-franchise-order', order.franchiseId, order);
       } catch (err) {
         console.error('[Socket] Failed to emit new-franchise-order', err);
       }
@@ -1031,7 +1031,7 @@ export class FranchiseOrderService {
     });
 
     try {
-      SocketService.io.emit('franchise-order-updated', updatedOrder);
+      SocketService.notify('franchise-order-updated', updatedOrder.franchiseId, updatedOrder);
     } catch (err) {
       console.error('[Socket] Failed to emit franchise-order-updated', err);
     }

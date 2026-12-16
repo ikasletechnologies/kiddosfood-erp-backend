@@ -77,7 +77,7 @@ export class POSController {
       // Auto-add loyalty points: 1 point per ₹10 spent
       let cid = customerId;
       if (!cid && customerName) {
-        const existing = await prisma.customer.findFirst({ where: { name: customerName } });
+        const existing = await prisma.customer.findFirst({ where: { name: customerName, franchiseId } });
         cid = existing?.id;
       }
       if (cid && !/walk[-_ ]?in/i.test(cid)) {
@@ -92,7 +92,7 @@ export class POSController {
 
       res.status(201).json(order);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
