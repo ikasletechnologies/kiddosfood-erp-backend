@@ -4,6 +4,8 @@ import { CRMService } from '../crm/crm.service';
 import { IsolationUtil } from '../../utils/isolation.util';
 import { FranchiseService } from '../franchise/franchise.service';
 
+const DUPLICATE_PHONE = 'Another customer already uses this phone number or email.';
+
 export class CustomerController {
   static async getAll(req: Request, res: Response) {
     try {
@@ -78,6 +80,7 @@ export class CustomerController {
       const customer = await CustomerService.create(data);
       res.status(201).json(customer);
     } catch (error: any) {
+      if (error?.code === 'P2002') return res.status(409).json({ error: DUPLICATE_PHONE });
       res.status(500).json({ error: error.message });
     }
   }
@@ -106,6 +109,7 @@ export class CustomerController {
       const customer = await CustomerService.update(req.params.id, data, ownFranchiseId);
       res.json(customer);
     } catch (error: any) {
+      if (error?.code === 'P2002') return res.status(409).json({ error: DUPLICATE_PHONE });
       const status = error.message === 'Customer not found' ? 404 : 500;
       res.status(status).json({ error: error.message });
     }
@@ -118,6 +122,7 @@ export class CustomerController {
       await CustomerService.delete(req.params.id, ownFranchiseId);
       res.json({ success: true });
     } catch (error: any) {
+      if (error?.code === 'P2002') return res.status(409).json({ error: DUPLICATE_PHONE });
       const status = error.message === 'Customer not found' ? 404 : 500;
       res.status(status).json({ error: error.message });
     }
@@ -152,6 +157,7 @@ export class CustomerController {
       const history = await CustomerService.getItemHistory(req.params.id, franchiseId);
       res.json(history);
     } catch (error: any) {
+      if (error?.code === 'P2002') return res.status(409).json({ error: DUPLICATE_PHONE });
       const status = error.message === 'Customer not found' ? 404 : 500;
       res.status(status).json({ error: error.message });
     }

@@ -66,7 +66,7 @@ export class OrderController {
       // Ensure 'method' maps to enum ('CASH', 'UPI', 'CARD')
       const method = req.body.method || req.body.paymentMode || 'CASH';
       const accountId = req.body.accountId;
-      const order = await POSService.payOrder(req.params.id, method, accountId, user?.userId);
+      const order = await POSService.payOrder(req.params.id, method, accountId, user?.userId, req.body.amount);
       res.status(200).json(order);
     } catch (error: any) {
       res.status(error.statusCode || 500).json({ error: error.message });
@@ -82,7 +82,7 @@ export class OrderController {
       const order = await POSService.checkout({ ...req.body, franchiseId });
       res.status(201).json(order);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -95,7 +95,10 @@ export class OrderController {
 
       const filters: any = {};
       if (franchiseId) filters.franchiseId = franchiseId;
-      if (req.query.status) Object.assign(filters, { status: req.query.status });
+      for (const key of ['status', 'search', 'invoiceNum']) {
+        const value = req.query[key];
+        if (typeof value === 'string' && value.trim()) filters[key] = value.trim();
+      }
       
       const orders = await POSService.getAllOrders(filters);
       res.json(orders);

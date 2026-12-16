@@ -174,6 +174,7 @@ import { POSService } from '../pos/pos.service';
 import { FranchiseService } from '../franchise/franchise.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { LotPricingService } from '../sales/lot-pricing.service';
+import { assertChallanQuantities, challanIssueRefs } from '../sales/stock-issue.util';
 import { FranchiseOrder, ItemCategory, PaymentMode, LedgerType, FranchiseLedgerRefType } from '@prisma/client';
 import { PaymentValidationError } from '../../utils/errors';
 import { splitGstAmount, computeGstUtilization, resolveSellerStatesFor } from '../../utils/gst-tax.util';
@@ -735,7 +736,10 @@ export class FinanceService {
         order: { status: { not: 'CANCELLED' }, ...partyFilter, ...(params.franchiseId ? { franchiseId: params.franchiseId } : {}) },
       },
       include: {
-        order: { select: { id: true, invoiceNum: true, partyType: true, partyId: true, customerId: true, franchiseId: true } },
+        order: { select: {
+          id: true, invoiceNum: true, partyType: true, partyId: true, customerId: true, franchiseId: true,
+          payments: { where: { invoiceId: null, status: 'SUCCESS', isCancelled: false, allocations: { none: {} } }, select: { paidAmount: true } },
+        } },
         payments: { select: { paidAmount: true, status: true, isCancelled: true } },
         allocations: { select: { amount: true, payment: { select: { status: true, isCancelled: true, invoiceId: true } } } },
       },
@@ -749,7 +753,8 @@ export class FinanceService {
         const allocated = inv.allocations
           .filter(a => ['PAID', 'SUCCESS'].includes(a.payment.status) && !a.payment.isCancelled && a.payment.invoiceId !== inv.id)
           .reduce((s, a) => s + (a.amount || 0), 0);
-        const paidSoFar = round2(direct + allocated);
+        const returnCredits = (inv.order?.payments || []).reduce((s, p) => s + (p.paidAmount || 0), 0);
+        const paidSoFar = round2(direct + returnCredits + allocated);
         return {
           id: inv.id,
           orderId: inv.orderId,
@@ -1677,9 +1682,15 @@ export class FinanceService {
   // an invoice's history is correct regardless of which path it was paid
   // through.
   private static async getInvoicePaidAmount(tx: any, invoiceId: string): Promise<number> {
-    const [direct, allocated] = await Promise.all([
+    const [direct, credits, allocated] = await Promise.all([
       tx.payment.aggregate({
         where: { invoiceId, status: 'PAID', isCancelled: false },
+        _sum: { paidAmount: true },
+      }),
+      // Return credits settled against this bill: no money moved, so they
+      // are SUCCESS payments on the order rather than PAID on the invoice.
+      tx.payment.aggregate({
+        where: { invoiceId: null, order: { invoice: { id: invoiceId } }, status: 'SUCCESS', isCancelled: false, allocations: { none: {} } },
         _sum: { paidAmount: true },
       }),
       tx.paymentAllocation.aggregate({
@@ -1698,7 +1709,7 @@ export class FinanceService {
         _sum: { amount: true },
       }),
     ]);
-    return (direct._sum.paidAmount || 0) + (allocated._sum.amount || 0);
+    return (direct._sum.paidAmount || 0) + (credits._sum.paidAmount || 0) + (allocated._sum.amount || 0);
   }
 
   // Report-query counterpart to getInvoicePaidAmount, for the many read
@@ -1849,6 +1860,10 @@ export class FinanceService {
       // set but orderId left null would silently vanish from any
       // franchise-filtered Payments list.
       let orderIdForInvoice: string | undefined;
+      // Two receipts for one invoice run one after the other, so the second
+      // is checked against the balance the first one left.
+      const invoicesToLock = [...new Set([data.invoiceId, ...(rawAllocations || []).map(a => a.invoiceId)].filter((id): id is string => typeof id === 'string' && !!id))].sort();
+      for (const id of invoicesToLock) await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${id} FOR UPDATE`;
       if (data.invoiceId && !rawAllocations) {
         const invoiceForGuard = await tx.invoice.findUnique({ where: { id: data.invoiceId } });
         if (!invoiceForGuard) throw new Error('Invoice not found.');
@@ -2113,6 +2128,17 @@ export class FinanceService {
             const share = isMultiInvoice ? parseFloat(rawAllocations!.find((a) => a.invoiceId === invId)!.amount as any) : amount;
             await applyInvoiceReceiptToOrder(tx, payment, invId, share);
           }
+        }
+      }
+
+      // A return credit settles its bill without money moving.
+      if (status === 'SUCCESS' && flow === 'IN' && data.orderId && !invoiceIdsToRecompute.length) {
+        const bill = await tx.invoice.findUnique({ where: { orderId: data.orderId } });
+        if (bill && bill.status !== 'CANCELLED') {
+          const settled = await this.getInvoicePaidAmount(tx, bill.id);
+          const newStatus = settled >= bill.finalAmount - 0.01 ? 'PAID' : 'PARTIAL';
+          await tx.invoice.update({ where: { id: bill.id }, data: { status: newStatus } });
+          await tx.order.update({ where: { id: bill.orderId }, data: { paymentStatus: newStatus } });
         }
       }
 
@@ -2857,9 +2883,13 @@ export class FinanceService {
           await freeOrderStockForBilling(tx, sourceFranchiseOrder);
         }
       }
-      const noStockIssue = deferred || !!sourceChallan || !!sourceFranchiseOrder;
+      // A delivered challan's goods leave stock when it is billed, unless the
+      // challan already took them out itself.
+      const challanIssued = !!sourceChallan && (await challanIssueRefs(tx, sourceChallan)).length > 0;
+      const noStockIssue = deferred || challanIssued || !!sourceFranchiseOrder;
+      if (sourceChallan) await assertChallanQuantities(tx, sourceChallan.id, data.items);
 
-      if (deferred || (!sourceChallan && data.items.some(line => line.lotAllocations !== undefined))) data = { ...data, items: await InvoiceFulfilmentService.prepareInvoiceItems(tx, data.items, sellerFranchiseId, data.pendingAllocationConfirmed === true) };
+      if (deferred || (!challanIssued && data.items.some(line => line.lotAllocations !== undefined))) data = { ...data, items: await InvoiceFulfilmentService.prepareInvoiceItems(tx, data.items, sellerFranchiseId, data.pendingAllocationConfirmed === true) };
       // 1. Validate real available stock for all items before invoice creation
       const itemsToDeduct: Array<{
         inventoryItem: any;
@@ -3350,19 +3380,7 @@ export class FinanceService {
           }
         });
 
-        if (received > 0) {
-          await tx.customerLedger.create({
-            data: {
-              customerId: data.customerId,
-              type: 'CREDIT',
-              amount: received,
-              paymentMode: ledgerPaymentMode,
-              referenceType: 'PAYMENT',
-              referenceId: order.id,
-              note: `Payment Received for Invoice #${invoiceNum}`
-            }
-          });
-        }
+        // The receipt's own CREDIT was posted by createPayment above.
       }
 
       // Automatically deduct inventory based on the items sold

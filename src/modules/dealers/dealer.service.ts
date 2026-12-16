@@ -1,4 +1,5 @@
 import prisma from '../../lib/prisma';
+import { AppError } from '../../middleware/error.middleware';
 import { createOrderItemUnitResolver } from '../../utils/order-item-unit.util';
 
 export class DealerService {
@@ -24,12 +25,12 @@ export class DealerService {
     if (dealerIds.length === 0) return result;
 
     const orders = await prisma.order.findMany({
-      where: { partyType: 'DEALER', partyId: { in: dealerIds } },
+      where: { partyType: 'DEALER', partyId: { in: dealerIds }, status: { not: 'CANCELLED' } },
       select: {
         partyId: true,
         totalAmount: true,
-        payments: { select: { paidAmount: true, isCancelled: true, status: true } },
-        invoice: { select: { allocations: { select: { amount: true, payment: { select: { status: true, isCancelled: true } } } } } }
+        payments: { select: { id: true, paidAmount: true, isCancelled: true, status: true } },
+        invoice: { select: { allocations: { select: { amount: true, payment: { select: { id: true, status: true, isCancelled: true } } } } } }
       }
     });
 
@@ -38,7 +39,7 @@ export class DealerService {
       const isValid = (p: { isCancelled: boolean; status: string }) => !p.isCancelled && p.status !== 'CANCELLED';
       const direct = o.payments.filter(isValid).reduce((sum, p) => sum + (p.paidAmount || 0), 0);
       const allocated = (o.invoice?.allocations || [])
-        .filter((a) => isValid(a.payment))
+        .filter((a) => isValid(a.payment) && !o.payments.some((p) => p.id === a.payment.id))
         .reduce((sum, a) => sum + (a.amount || 0), 0);
       const paid = direct + allocated;
       const due = (o.totalAmount || 0) - paid;
@@ -203,6 +204,13 @@ export class DealerService {
       const owned = await prisma.dealer.findFirst({ where: { id, franchiseId } });
       if (!owned) throw new Error('Dealer not found');
     }
+    const [bills, challans] = await Promise.all([
+      prisma.order.count({ where: { partyType: 'DEALER', partyId: id } }),
+      prisma.deliveryChallan.count({ where: { dealerId: id } }),
+    ]);
+    if (bills || challans) {
+      throw new AppError('This dealer has invoices or delivery challans and cannot be deleted. Set the dealer to Inactive instead.', 409);
+    }
     return prisma.dealer.delete({ where: { id } });
   }
 
@@ -231,7 +239,7 @@ export class DealerService {
       const direct = o.payments.reduce((sum, p) => sum + (p.paidAmount || 0), 0);
       const allocated = (o.invoice?.allocations || []).reduce((sum, a) => sum + (a.amount || 0), 0);
       const paid = direct + allocated;
-      const balance = Math.max(0, Number((o.totalAmount - paid).toFixed(2)));
+      const balance = o.status === 'CANCELLED' ? 0 : Math.max(0, Number((o.totalAmount - paid).toFixed(2)));
       return {
         id: o.id,
         type: 'POS Sale',
@@ -285,7 +293,10 @@ export class DealerService {
       prisma.deliveryChallan.findMany({
         where: {
           dealerId: id,
-          status: { notIn: ['CANCELLED', 'REJECTED'] }
+          status: { notIn: ['DRAFT', 'CANCELLED', 'REJECTED'] },
+          // A challan of an invoice, or one already billed, is counted there.
+          sourceInvoiceId: null,
+          convertedOrderId: null
         },
         include: {
           items: true

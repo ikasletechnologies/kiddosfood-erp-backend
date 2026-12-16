@@ -147,7 +147,7 @@ export class DealerController {
       await DealerService.delete(req.params.id, ownFranchiseId);
       res.json({ message: 'Dealer deleted successfully' });
     } catch (error) {
-      const status = (error as Error).message === 'Dealer not found' ? 404 : 500;
+      const status = (error as Error).message === 'Dealer not found' ? 404 : (error as any).statusCode || 500;
       res.status(status).json({ error: (error as Error).message });
     }
   }

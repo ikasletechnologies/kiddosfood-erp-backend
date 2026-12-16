@@ -445,7 +445,7 @@ export class POSService {
   }
 
   // Step 5: Finalize Payment
-  static async payOrder(orderId: string, method: 'CASH'|'UPI'|'CARD', accountId: string, createdBy?: string) {
+  static async payOrder(orderId: string, method: 'CASH'|'UPI'|'CARD', accountId: string, createdBy?: string, requestedAmount?: unknown) {
     if (!accountId) throw new Error('Source Account ID is required for POS payments.');
 
     return prisma.$transaction(async (tx) => {
@@ -471,6 +471,10 @@ export class POSService {
       const outstanding = Number((order.totalAmount - paidSoFar).toFixed(2));
       if (outstanding <= 0.009) throw new AppError('This order is already fully paid.', 409);
 
+      const amount = requestedAmount === undefined || requestedAmount === null || requestedAmount === '' ? outstanding : Number(requestedAmount);
+      if (!(amount > 0)) throw new AppError('Enter a payment amount greater than zero.', 400);
+      if (amount > outstanding + 0.009) throw new AppError(`The payment (₹${amount.toFixed(2)}) is more than the ₹${outstanding.toFixed(2)} still due on this order.`, 400);
+
       // Ensure invoice exists
       let invoice = order.invoice;
       if (!invoice) {
@@ -483,7 +487,7 @@ export class POSService {
       // credited every customer payment TWICE.
       await FinanceService.createPayment({
         tx,
-        amount: outstanding,
+        amount,
         flow: 'IN',
         status: 'PAID',
         sourceAccount: accountId,
@@ -547,6 +551,9 @@ export class POSService {
     // Validate prices first before proceeding
     if (data.items) {
       for (const item of data.items) {
+        if (!(Number.isFinite(Number(item.quantity)) && Number(item.quantity) > 0)) {
+          throw new AppError('Every item needs a quantity greater than zero.', 400);
+        }
         const price = item.price || (item as any).unitPrice || 0;
         if (price <= 0) {
           throw new Error(`Cannot checkout. One or more items do not have a valid selling price configured.`);
@@ -1030,44 +1037,66 @@ export class POSService {
     // reconciliation target.
     const orders = await prisma.order.findMany({
       where: { franchiseId, status: 'COMPLETED', createdAt: dateRange },
-      select: { totalAmount: true, payments: { select: { paidAmount: true, status: true, isCancelled: true } } }
+      select: {
+        id: true,
+        totalAmount: true,
+        payments: { select: { id: true, paidAmount: true, status: true, isCancelled: true } },
+        invoice: { select: { id: true, allocations: { select: { amount: true, payment: { select: { id: true, status: true, isCancelled: true } } } } } }
+      }
     });
     const orderCount = orders.length;
     const grandTotal = orders.reduce((sum, o) => sum + o.totalAmount, 0);
 
-    // Credit sales (POS "Other/Credit Payments", or a Sale Invoice saved
-    // unpaid/partial): the part of today's bills still unpaid. This is sales
-    // value that legitimately has no receipt today.
-    const creditOutstanding = orders.reduce((sum, o) => {
-      const paid = o.payments
-        .filter(p => !p.isCancelled && (p.status === 'PAID' || p.status === 'SUCCESS'))
-        .reduce((s, p) => s + (p.paidAmount || 0), 0);
-      return sum + Math.max(0, o.totalAmount - paid);
-    }, 0);
-
-    // Actual settled receipts for those sales — this Payment.paymentMode
-    // value (canonical PaymentMode enum: CASH/UPI/CARD/...) is the source
-    // of truth for the mode breakdown, never the Order row (Order has no
-    // payment-mode column at all — the old UI was reading a field,
-    // `order.paymentMode`, that never existed on that model).
+    // Every receipt this branch took today, however it was entered: at the
+    // counter, on a Sale Invoice, as Payment-In, over several invoices, or as
+    // an advance. Payment.paymentMode is the source of truth for the mode
+    // breakdown (Order has no payment-mode column at all). Return credits are
+    // SUCCESS, not PAID: no money came in for them.
     const receipts = await prisma.payment.findMany({
       where: {
-        sourceModule: 'POS',
-        linkedDocType: 'INVOICE',
         status: 'PAID',
         isCancelled: false,
         createdAt: dateRange,
-        order: { franchiseId }
+        AND: [
+          { OR: [{ flow: 'IN' }, { flow: null, sourceModule: 'POS', linkedDocType: 'INVOICE' }] },
+          { OR: [
+            { order: { franchiseId } },
+            { allocations: { some: { invoice: { order: { franchiseId } } } } },
+            { orderId: null, allocations: { none: {} }, entityType: { in: ['CUSTOMER', 'DEALER'] }, account: { franchiseId } },
+          ] },
+        ],
+        sourceModule: { not: 'TRANSFER' },
+        reversalOfPaymentId: null,
       },
-      select: { paymentMode: true, paidAmount: true, order: { select: { createdAt: true } } }
+      select: { id: true, paymentMode: true, paidAmount: true, orderId: true, allocations: { select: { invoiceId: true, amount: true } } }
     });
+    const receiptIds = new Set(receipts.map(p => p.id));
 
-    // Receipts collected today against bills from an EARLIER day (credit
-    // being paid off). Real cash in the drawer today, but not part of
-    // today's gross sales.
-    const creditCollected = receipts
-      .filter(p => p.order && p.order.createdAt < businessDate)
-      .reduce((s, p) => s + p.paidAmount, 0);
+    const orderOfInvoice = new Map(orders.filter(o => o.invoice).map(o => [o.invoice!.id, o.id]));
+    const todayOrderIds = new Set(orders.map(o => o.id));
+    // Receipts collected today against bills from an EARLIER day, or not
+    // against any bill: real money today, but not part of today's sales.
+    const creditCollected = receipts.reduce((sum, p) => {
+      const forToday = p.allocations.length
+        ? p.allocations.filter(a => orderOfInvoice.has(a.invoiceId)).reduce((s, a) => s + a.amount, 0)
+        : p.orderId && todayOrderIds.has(p.orderId) ? p.paidAmount : 0;
+      return sum + Math.max(0, p.paidAmount - forToday);
+    }, 0);
+
+    // Part of today's bills with no money received today: still owed
+    // (credit sales), or settled by a return credit or an earlier receipt.
+    let creditOutstanding = 0;
+    let settledWithoutReceipt = 0;
+    for (const o of orders) {
+      const settled = [
+        ...o.payments.filter(p => !p.isCancelled && (p.status === 'PAID' || p.status === 'SUCCESS')).map(p => ({ id: p.id, amount: p.paidAmount || 0 })),
+        ...(o.invoice?.allocations || [])
+          .filter(a => !a.payment.isCancelled && (a.payment.status === 'PAID' || a.payment.status === 'SUCCESS') && !o.payments.some(p => p.id === a.payment.id))
+          .map(a => ({ id: a.payment.id, amount: a.amount || 0 })),
+      ];
+      creditOutstanding += Math.max(0, o.totalAmount - settled.reduce((s, p) => s + p.amount, 0));
+      settledWithoutReceipt += settled.filter(p => !receiptIds.has(p.id)).reduce((s, p) => s + p.amount, 0);
+    }
 
     let cashTotal = 0, upiTotal = 0, cardTotal = 0, otherTotal = 0;
     for (const p of receipts) {
@@ -1086,6 +1115,7 @@ export class POSService {
       where: {
         sourceModule: 'POS',
         linkedDocType: 'DIRECT',
+        OR: [{ flow: 'OUT' }, { flow: null }],
         status: 'PAID',
         isCancelled: false,
         createdAt: dateRange,
@@ -1095,6 +1125,7 @@ export class POSService {
     });
     const refundTotal = refundPayments.reduce((sum, p) => sum + p.paidAmount, 0);
     const netTotal = collectionTotal - refundTotal;
+    const expectedCollection = grandTotal - creditOutstanding - settledWithoutReceipt + creditCollected;
 
     return {
       businessDate,
@@ -1112,8 +1143,8 @@ export class POSService {
       // Expected receipts = today's gross sales − what was left on credit +
       // credit from earlier days collected today. (Before credit sales
       // existed this was simply collectionTotal === grandTotal.)
-      expectedCollection: grandTotal - creditOutstanding + creditCollected,
-      reconciled: Math.abs(collectionTotal - (grandTotal - creditOutstanding + creditCollected)) < 0.01
+      expectedCollection,
+      reconciled: Math.abs(collectionTotal - expectedCollection) < 0.01
     };
   }
 

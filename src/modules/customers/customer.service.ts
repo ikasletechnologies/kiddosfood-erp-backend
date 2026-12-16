@@ -191,12 +191,39 @@ export class CustomerService {
     if (billingAddress && !customerData.address) {
       customerData.address = billingAddress;
     }
-    return prisma.customer.update({
-      where: { id },
-      data: {
-        ...customerData,
-        asOfDate: customerData.asOfDate === null ? null : (customerData.asOfDate ? new Date(customerData.asOfDate) : undefined),
+    return prisma.$transaction(async (tx) => {
+      const customer = await tx.customer.update({
+        where: { id },
+        data: {
+          ...customerData,
+          asOfDate: customerData.asOfDate === null ? null : (customerData.asOfDate ? new Date(customerData.asOfDate) : undefined),
+        }
+      });
+      // The ledger carries the opening balance as an entry of its own, so a
+      // changed opening balance replaces that entry.
+      if (customerData.openingBalance !== undefined) {
+        const opening = Number(customer.openingBalance) || 0;
+        const entries = await tx.customerLedger.findMany({ where: { customerId: id, referenceType: 'OPENING_BALANCE' } });
+        const posted = entries.reduce((sum, e) => sum + (e.type === 'DEBIT' ? e.amount : -e.amount), 0);
+        if (Math.abs(posted - opening) > 0.009) {
+          await tx.customerLedger.deleteMany({ where: { id: { in: entries.map(e => e.id) } } });
+          if (opening !== 0) {
+            await tx.customerLedger.create({
+              data: {
+                customerId: id,
+                type: opening > 0 ? 'DEBIT' : 'CREDIT',
+                amount: Math.abs(opening),
+                paymentMode: 'CASH',
+                referenceType: 'OPENING_BALANCE',
+                referenceId: id,
+                note: 'Opening balance',
+                ...(entries[0] ? { createdAt: entries[0].createdAt } : {}),
+              }
+            });
+          }
+        }
       }
+      return customer;
     });
   }
 

@@ -7,7 +7,8 @@ import { FranchiseService } from '../franchise/franchise.service';
 import { businessDayRangeFilter, resolveDatePreset } from '../../utils/business-date.util';
 import { SalesProfitabilityService } from './sales-profitability.service';
 import { assertBillablePrice } from '../../utils/selling-price.util';
-import { LotPricingService } from './lot-pricing.service';
+import { LotPricingService, scopeWhere } from './lot-pricing.service';
+import { RETURNED_ON_CHALLAN, baseUnitFactor, challanIssueRefs, challanReturnedQty, dispatchedQty, invoiceIssueRefs, salesReturnedQty, StockRef } from './stock-issue.util';
 
 // Atomic, collision-safe document numbering. A raw `.count()`-based scheme
 // (the old approach here) lets two concurrent requests read the same N
@@ -2254,7 +2255,7 @@ export class SalesService {
     if (data.posOrderId) {
       const po = await tx.order.findUnique({ where: { id: data.posOrderId }, select: { franchiseId: true } });
       const scopeFranchiseId = po?.franchiseId ? await FranchiseService.toInventoryScopeId(tx, po.franchiseId) : null;
-      return { refs: [{ referenceType: 'ORDER', referenceId: data.posOrderId }], scopeFranchiseId };
+      return { refs: await invoiceIssueRefs(tx, data.posOrderId), scopeFranchiseId };
     }
     if (data.franchiseOrderId) {
       const fo = await tx.franchiseOrder.findUnique({ where: { id: data.franchiseOrderId }, select: { franchiseId: true } });
@@ -2280,17 +2281,18 @@ export class SalesService {
   // same line.
   private static async _resolveInventoryItemForReturnLine(tx: any, scopeFranchiseId: string | null, item: { productId?: string | null; productName?: string | null }): Promise<any> {
     let invItem: any = null;
+    const scope = await scopeWhere(tx, scopeFranchiseId);
     if (item.productId) {
       const product = await tx.product.findUnique({ where: { id: item.productId } });
       if (product?.sku) {
-        invItem = await tx.inventoryItem.findFirst({ where: { sku: product.sku, franchiseId: scopeFranchiseId } });
+        invItem = await tx.inventoryItem.findFirst({ where: { sku: product.sku, ...scope } });
       }
       if (!invItem && product?.name) {
-        invItem = await tx.inventoryItem.findFirst({ where: { name: { equals: product.name, mode: 'insensitive' }, franchiseId: scopeFranchiseId } });
+        invItem = await tx.inventoryItem.findFirst({ where: { name: { equals: product.name, mode: 'insensitive' }, ...scope } });
       }
     }
     if (!invItem && item.productName) {
-      invItem = await tx.inventoryItem.findFirst({ where: { name: { equals: item.productName, mode: 'insensitive' }, franchiseId: scopeFranchiseId } });
+      invItem = await tx.inventoryItem.findFirst({ where: { name: { equals: item.productName, mode: 'insensitive' }, ...scope } });
     }
     return invItem;
   }
@@ -2350,7 +2352,8 @@ export class SalesService {
     const layers: Layer[] = [];
 
     for (const mv of movements) {
-      const qty = Math.abs(mv.quantity || 0);
+      // Layers are kept in base stock units, like the lots they restore.
+      const qty = Math.abs(mv.baseQty ?? mv.quantity ?? 0);
       if (qty <= 0.0000001) continue;
 
       const breakdown = Array.isArray(mv.consumptionBreakdown) ? (mv.consumptionBreakdown as any[]) : null;
@@ -2514,6 +2517,7 @@ export class SalesService {
         discountPct: number; // % discount already recorded on this line (0 for FranchiseOrderItem, which has no discount concept)
         taxAmountFull: number; // actual persisted tax charged for the FULL original line (0 for FranchiseOrderItem lines, apportioned instead — see apportionedTax)
         apportionedLeftoverDiscount?: number; // POS-only: full-line share of the order-level "leftover" (manual/ad-hoc) discount not captured by discountPct
+        unit?: string | null; // POS-only: the unit the line was billed in
         apportionedTax?: number; // FranchiseOrder-only: full-line share of FranchiseOrder.taxAmount, apportioned by gross-value weight
       };
       const originalLineMap = new Map<string, OriginalLine>();
@@ -2528,6 +2532,10 @@ export class SalesService {
       // left empty/null otherwise — a standalone/manual return has no
       // original consumption to trace, so every line on it is Case C.
       let previouslyReturned: Record<string, number> = {};
+      // Goods of this invoice that already came back on a delivery challan
+      // return: credited here, but never put into stock a second time.
+      const creditOnlyLeft: Record<string, number> = {};
+      const physicallyReturned: Record<string, number> = {};
       let provenanceRefs: Array<{ referenceType: string; referenceId: string }> = [];
       let provenanceScopeFranchiseId: string | null = null;
       // POS invoice round-off context (see the round-off step below).
@@ -2600,12 +2608,20 @@ export class SalesService {
               if (!key) continue;
               const lineGross = (oi.price || 0) * (oi.quantity || 0);
               const apportionedLeftoverDiscount = orderTotalGross > 0 ? leftoverDiscount * (lineGross / orderTotalGross) : 0;
+              // One product can be billed on several lines (one per lot):
+              // returns are entered per product, so the lines are added up.
+              const lineDiscount = lineGross * ((oi.discountPct || 0) / 100);
+              const prior = originalLineMap.get(String(key));
+              const gross = (prior ? prior.price * prior.quantity : 0) + lineGross;
+              const quantity = (prior?.quantity || 0) + (oi.quantity || 0);
+              const discount = (prior ? prior.price * prior.quantity * (prior.discountPct / 100) : 0) + lineDiscount;
               originalLineMap.set(String(key), {
-                price: oi.price || 0,
-                quantity: oi.quantity || 0,
-                discountPct: oi.discountPct || 0,
-                taxAmountFull: oi.taxAmount || 0,
-                apportionedLeftoverDiscount
+                price: prior ? (quantity > 0 ? gross / quantity : 0) : (oi.price || 0),
+                quantity,
+                discountPct: prior ? (gross > 0 ? (discount / gross) * 100 : 0) : (oi.discountPct || 0),
+                taxAmountFull: (prior?.taxAmountFull || 0) + (oi.taxAmount || 0),
+                apportionedLeftoverDiscount: (prior?.apportionedLeftoverDiscount || 0) + apportionedLeftoverDiscount,
+                unit: oi.unit
               });
             }
           }
@@ -2653,18 +2669,40 @@ export class SalesService {
           }
         }
 
+        const same = (o: { productId?: string; productName?: string }, item: { productId?: string; productName?: string }) =>
+          Boolean((item.productId && o.productId === item.productId) || (item.productName && o.productName === item.productName));
+        const dispatched = data.posOrderId ? await dispatchedQty(tx, data.posOrderId) : {};
+        const requested: Record<string, number> = {};
         for (const item of data.items) {
-          if (item.quantity <= 0) {
+          if (!(Number(item.quantity) > 0)) {
             throw new Error(`Return quantity for ${item.productName} must be greater than zero.`);
           }
-          const orig = originalItems.find(o => (item.productId && o.productId === item.productId) || (item.productName && o.productName === item.productName));
-          if (orig) {
-            const key = item.productId || item.productName;
-            const already = previouslyReturned[key] || 0;
-            const returnable = orig.quantity - already;
-            if (item.quantity > returnable + 0.001) {
-              throw new Error(`Cannot return ${item.quantity} units of ${item.productName}. Original sold: ${orig.quantity}, already returned: ${already}, maximum returnable: ${returnable}.`);
-            }
+          const matches = originalItems.filter(o => same(o, item));
+          if (!matches.length) {
+            if (data.posOrderId && originalItems.length) throw new Error(`${item.productName || 'This item'} is not on the selected invoice and cannot be returned against it.`);
+            continue;
+          }
+          const key = item.productId || item.productName;
+          requested[key] = (requested[key] || 0) + Number(item.quantity);
+          const sold = matches.reduce((sum, o) => sum + o.quantity, 0);
+          const already = previouslyReturned[key] || 0;
+          const returnable = sold - already;
+          if (requested[key] > returnable + 0.001) {
+            throw new Error(`Cannot return ${requested[key]} units of ${item.productName}. Original sold: ${sold}, already returned: ${already}, maximum returnable: ${returnable}.`);
+          }
+          const sent = dispatched[matches[0].productId || ''];
+          if (sent !== undefined && requested[key] > sent - already + 0.001) {
+            throw new Error(`Only ${sent} of ${sold} ${item.productName} has been dispatched on this invoice, and ${already} already returned. Goods that have not been dispatched cannot be returned.`);
+          }
+        }
+
+        if (data.posOrderId) {
+          const [onChallans, restocked] = await Promise.all([challanReturnedQty(tx, data.posOrderId), salesReturnedQty(tx, data.posOrderId)]);
+          for (const [productId, quantity] of Object.entries(onChallans)) {
+            creditOnlyLeft[productId] = Math.max(0, quantity - ((previouslyReturned[productId] || 0) - (restocked[productId] || 0)));
+          }
+          for (const productId of new Set([...Object.keys(onChallans), ...Object.keys(restocked)])) {
+            physicallyReturned[productId] = (onChallans[productId] || 0) + (restocked[productId] || 0);
           }
         }
 
@@ -2726,7 +2764,16 @@ export class SalesService {
       let totalTaxableValue = 0;
       let totalTaxAmount = 0;
       const returnItemsData: any[] = [];
+      const lines: Array<(typeof data.items)[number] & { creditOnly?: boolean }> = [];
       for (const item of data.items) {
+        const creditOnly = Math.min(item.quantity, creditOnlyLeft[item.productId || ''] || 0);
+        if (creditOnly > 0.0001) {
+          creditOnlyLeft[item.productId!] -= creditOnly;
+          lines.push({ ...item, quantity: creditOnly, creditOnly: true });
+        }
+        if (item.quantity - creditOnly > 0.0001) lines.push({ ...item, quantity: item.quantity - creditOnly });
+      }
+      for (const item of lines) {
         const key = item.productId || item.productName;
         const orig = key ? originalLineMap.get(String(key)) : undefined;
 
@@ -2783,15 +2830,19 @@ export class SalesService {
         let costReversal: number | null = null;
         let costProvenance: string = 'PROVENANCE_UNAVAILABLE';
 
-        if (provenanceRefs.length) {
+        if (item.creditOnly) {
+          costProvenance = RETURNED_ON_CHALLAN;
+        } else if (provenanceRefs.length) {
           const provInvItem = await SalesService._resolveInventoryItemForReturnLine(tx, provenanceInvScopeId, item);
           if (provInvItem) {
-            const alreadyReturnedForLine = previouslyReturned[key || ''] || 0;
+            const alreadyReturnedForLine = data.posOrderId ? physicallyReturned[key || ''] || 0 : previouslyReturned[key || ''] || 0;
+            const factor = await baseUnitFactor(tx, provInvItem.id, orig?.unit);
+            if (data.posOrderId) physicallyReturned[key || ''] = alreadyReturnedForLine + item.quantity;
             const result = await SalesService._computeReturnFifoAllocation(tx, {
               itemId: provInvItem.id,
               refs: provenanceRefs,
-              alreadyReturnedQty: alreadyReturnedForLine,
-              returnQty: item.quantity,
+              alreadyReturnedQty: alreadyReturnedForLine * factor,
+              returnQty: item.quantity * factor,
             });
             costProvenance = result.provenance;
             costAllocation = result.allocation;
@@ -2945,7 +2996,7 @@ export class SalesService {
     // party-classification logic in createReturnOrder above — safe to use
     // directly here.
     const scopeFranchiseId = await SalesService._resolveReturnRestoreScopeFranchiseId(tx, returnOrder);
-    const targetScopeId = await FranchiseService.toInventoryScopeId(tx, scopeFranchiseId);
+    const targetScope = await scopeWhere(tx, scopeFranchiseId);
 
     // The reference the ORIGINAL sale's outbound StockMovement(s) were
     // recorded under — needed to look up which InventoryBatch lot(s) this
@@ -2953,11 +3004,18 @@ export class SalesService {
     // posOrder/franchiseOrder (e.g. a free-form return) has nothing to look
     // up here, so recall detection is skipped for it exactly as before this
     // change — there is no schema link to trace in that case.
-    let saleRef: { referenceType: string; referenceId: string } | null = null;
-    if (returnOrder.posOrderId) saleRef = { referenceType: 'ORDER', referenceId: returnOrder.posOrderId };
-    else if (returnOrder.franchiseOrderId) saleRef = { referenceType: 'FRANCHISE_ORDER', referenceId: returnOrder.franchiseOrderId };
+    let saleRefs: StockRef[] = [];
+    if (returnOrder.posOrderId) saleRefs = await invoiceIssueRefs(tx, returnOrder.posOrderId);
+    else if (returnOrder.franchiseOrderId) saleRefs = [{ referenceType: 'FRANCHISE_ORDER', referenceId: returnOrder.franchiseOrderId }];
+    const soldUnits = new Map<string, string>();
+    if (returnOrder.posOrderId) {
+      const soldLines = await tx.orderItem.findMany({ where: { orderId: returnOrder.posOrderId }, select: { productId: true, unit: true } });
+      for (const line of soldLines) soldUnits.set(line.productId, line.unit);
+    }
 
     for (const item of returnOrder.items) {
+      // Already received into stock by a delivery challan return.
+      if (item.costProvenance === RETURNED_ON_CHALLAN) continue;
       const cond = (item.condition || 'GOOD').toUpperCase();
       let invItem: any = null;
 
@@ -2965,30 +3023,29 @@ export class SalesService {
         const product = await tx.product.findUnique({ where: { id: item.productId } });
         if (product?.sku) {
           invItem = await tx.inventoryItem.findFirst({
-            where: { sku: product.sku, franchiseId: targetScopeId }
+            where: { sku: product.sku, ...targetScope }
           });
         }
         if (!invItem && product?.name) {
           invItem = await tx.inventoryItem.findFirst({
-            where: { name: { equals: product.name, mode: 'insensitive' }, franchiseId: targetScopeId }
+            where: { name: { equals: product.name, mode: 'insensitive' }, ...targetScope }
           });
         }
       }
       if (!invItem && item.productName) {
         invItem = await tx.inventoryItem.findFirst({
-          where: { name: { equals: item.productName, mode: 'insensitive' }, franchiseId: targetScopeId }
+          where: { name: { equals: item.productName, mode: 'insensitive' }, ...targetScope }
         });
       }
 
       if (invItem) {
+        const baseQty = item.quantity * await baseUnitFactor(tx, invItem.id, soldUnits.get(item.productId || ''));
         // Recall override: regardless of what condition was submitted
         // (including "GOOD"), a return that traces back to a recalled
         // ProductBatch must never become normal saleable stock. Checked
         // before the GOOD/non-GOOD branch below so it can never be bypassed
         // by selecting GOOD.
-        const recallHit = saleRef
-          ? await RecallService.findRecallForSoldItem(tx, { ...saleRef, inventoryItemId: invItem.id })
-          : null;
+        const recallHit = await SalesService._recallForRefs(tx, saleRefs, invItem.id);
 
         if (recallHit) {
           await RecallService.recordRecallAffectedReturn(tx, {
@@ -2996,7 +3053,7 @@ export class SalesService {
             productBatchId: recallHit.productBatchId,
             allRecalledProductBatchIds: recallHit.allRecalledProductBatchIds,
             inventoryItemId: invItem.id,
-            quantity: item.quantity,
+            quantity: baseQty,
             userId,
             source: 'SALES_RETURN',
             sourceId: returnOrder.id,
@@ -3037,14 +3094,12 @@ export class SalesService {
             // SALES_RETURN_IN instead of PURCHASE_IN for consistency. The
             // Case C marker itself (item.costProvenance) is what makes this
             // auditable — never silent.
-            const sourceProductBatchId = saleRef
-              ? await RecallService.resolveSingleSourceProductBatchId(tx, { ...saleRef, inventoryItemId: invItem.id })
-              : null;
+            const sourceProductBatchId = await SalesService._singleSourceBatch(tx, saleRefs, invItem.id);
             if (sourceProductBatchId) {
               await InventoryService.recordMovement(tx, {
                 itemId: invItem.id,
                 type: 'SALES_RETURN_IN',
-                quantity: item.quantity,
+                quantity: baseQty,
                 referenceType: 'SALES_RETURN',
                 referenceId: returnOrder.id,
                 note: `Sales Return ${returnOrder.returnNumber}: +${item.quantity} ${item.productName} (cost provenance unavailable — restored at current cost)`,
@@ -3058,7 +3113,7 @@ export class SalesService {
             } else {
               await InventoryService.stockIn({
                 itemId: invItem.id,
-                quantity: item.quantity,
+                quantity: baseQty,
                 type: 'SALES_RETURN_IN',
                 referenceType: 'SALES_RETURN',
                 referenceId: returnOrder.id,
@@ -3083,10 +3138,53 @@ export class SalesService {
         }
       }
     }
+    await SalesService._takeReturnFromBranch(tx, returnOrder, userId);
+  }
+
+  // Goods a franchise sends back to HQ also leave the franchise's own stock,
+  // when they had been received there through its franchise order.
+  private static async _takeReturnFromBranch(tx: any, returnOrder: any, userId: string) {
+    if (!returnOrder.posOrderId) return;
+    const sale = await tx.order.findUnique({ where: { id: returnOrder.posOrderId }, select: { partyType: true, partyId: true, sourceQuotationId: true } });
+    if (sale?.partyType !== 'FRANCHISE' || !sale.partyId || !sale.sourceQuotationId) return;
+    for (const item of returnOrder.items) {
+      if (item.costProvenance === RETURNED_ON_CHALLAN || !item.productId) continue;
+      const product = await tx.product.findUnique({ where: { id: item.productId }, select: { sku: true } });
+      const branchItem = product?.sku ? await tx.inventoryItem.findFirst({ where: { sku: product.sku, franchiseId: sale.partyId } }) : null;
+      if (!branchItem || !(await tx.stockMovement.count({ where: { itemId: branchItem.id, referenceType: 'FRANCHISE_ORDER', referenceId: sale.sourceQuotationId, quantity: { gt: 0 } } }))) continue;
+      if (branchItem.currentStock + 0.0001 < item.quantity) {
+        throw new Error(`The franchise holds only ${branchItem.currentStock} of ${item.productName}, so ${item.quantity} cannot come back from it.`);
+      }
+      await InventoryService.stockOut({
+        itemId: branchItem.id, quantity: item.quantity, type: 'RETURN_OUT', referenceType: 'SALES_RETURN', referenceId: returnOrder.id,
+        note: `Returned to HQ on ${returnOrder.returnNumber}`, userId,
+      }, tx);
+    }
+  }
+
+  private static async _recallForRefs(tx: any, refs: StockRef[], inventoryItemId: string) {
+    const { RecallService } = require('../production/recall.service');
+    for (const ref of refs) {
+      const hit = await RecallService.findRecallForSoldItem(tx, { ...ref, inventoryItemId });
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  /** The one production batch the goods came from, or null when it is unknown or ambiguous. */
+  private static async _singleSourceBatch(tx: any, refs: StockRef[], inventoryItemId: string): Promise<string | null> {
+    const { RecallService } = require('../production/recall.service');
+    const found = new Set<string>();
+    for (const ref of refs) {
+      const id = await RecallService.resolveSingleSourceProductBatchId(tx, { ...ref, inventoryItemId });
+      if (id) found.add(id);
+    }
+    return found.size === 1 ? [...found][0] : null;
   }
 
   static async updateReturnOrder(id: string, data: { status?: string; approvedBy?: string }) {
     return await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "ReturnOrder" WHERE id = ${id} FOR UPDATE`;
       const existing = await tx.returnOrder.findUnique({
         where: { id },
         include: {
@@ -3098,6 +3196,10 @@ export class SalesService {
       });
 
       if (!existing) throw new Error('Return Order not found');
+      const allowed: Record<string, string[]> = { PENDING: ['APPROVED', 'REJECTED', 'COMPLETED'], APPROVED: ['COMPLETED'] };
+      if (data.status && data.status !== existing.status && !(allowed[existing.status] || []).includes(data.status)) {
+        throw new Error(`A ${existing.status.toLowerCase()} return cannot be changed to ${String(data.status).toLowerCase()}.`);
+      }
 
       const updateData: any = {
         status: data.status as any,
@@ -4049,7 +4151,7 @@ export class SalesService {
         await SalesService.dispatchChallanStock(updated, userId, tx);
       } else if (currentStatus === 'IN_TRANSIT' && updated.status === 'CLOSED' && (data as any).receiveStockOnDelivered) {
         await SalesService.receiveChallanStock(updated, userId, tx);
-      } else if (currentStatus === 'IN_TRANSIT' && updated.status === 'CANCELLED' && ((data as any).deductStockOnDispatch || (updated.sourceInvoiceId && await InvoiceFulfilmentService.isDeferred(tx, updated.sourceInvoiceId)))) {
+      } else if (currentStatus === 'IN_TRANSIT' && updated.status === 'CANCELLED' && await SalesService.challanMovedStock(tx, updated.id)) {
         await SalesService.reverseChallanStock(updated, userId, tx);
       }
 
@@ -4329,6 +4431,20 @@ export class SalesService {
         // id if null — never run through toInventoryScopeId).
         const sourceId = challan.sourceFranchiseId || (await FranchiseService.getHqFranchiseOrNull())?.id;
 
+        const issueRefs = await challanIssueRefs(tx, challan);
+        // Goods of an invoice can also come back on a sales return; both
+        // together can never exceed what was dispatched.
+        const salesReturned = challan.sourceInvoiceId ? await salesReturnedQty(tx, challan.sourceInvoiceId) : {};
+        const onChallans = challan.sourceInvoiceId ? await challanReturnedQty(tx, challan.sourceInvoiceId) : {};
+        const sentForInvoice: Record<string, number> = {};
+        if (challan.sourceInvoiceId) {
+          const sentLines = await tx.deliveryChallanItem.findMany({
+            where: { challan: { sourceInvoiceId: challan.sourceInvoiceId, status: { notIn: ['DRAFT', 'CANCELLED'] } } },
+            select: { productId: true, quantity: true },
+          });
+          for (const line of sentLines) if (line.productId) sentForInvoice[line.productId] = (sentForInvoice[line.productId] || 0) + line.quantity;
+        }
+
         const itemsToCreate: Array<{
           challanItemId: string; productId: string | null; productName: string; quantity: number; unit: string;
           costAllocation: any; costReversal: number | null; costProvenance: string;
@@ -4338,10 +4454,18 @@ export class SalesService {
           if (!dcItem) throw new Error('Return line does not match any item on this delivery challan.');
           const already = previouslyReturned[dcItem.id] || 0;
           const returnable = dcItem.quantity - already;
-          if (reqItem.quantity <= 0) throw new Error(`Return quantity for "${dcItem.productName}" must be greater than zero.`);
+          if (!(reqItem.quantity > 0)) throw new Error(`Return quantity for "${dcItem.productName}" must be greater than zero.`);
           if (reqItem.quantity > returnable + 0.001) {
             throw new Error(`Cannot return ${reqItem.quantity} of "${dcItem.productName}" — Dispatched ${dcItem.quantity}, already returned ${already}, returnable ${returnable}.`);
           }
+          if (dcItem.productId && challan.sourceInvoiceId) {
+            const left = (sentForInvoice[dcItem.productId] || 0) - (onChallans[dcItem.productId] || 0) - (salesReturned[dcItem.productId] || 0);
+            if (reqItem.quantity > left + 0.001) {
+              throw new Error(`Cannot return ${reqItem.quantity} of "${dcItem.productName}" — ${salesReturned[dcItem.productId] || 0} already came back on a sales return of this invoice, returnable ${Math.max(0, left)}.`);
+            }
+            onChallans[dcItem.productId] = (onChallans[dcItem.productId] || 0) + reqItem.quantity;
+          }
+          previouslyReturned[dcItem.id] = already + reqItem.quantity;
 
           // Phase 3A: compute the FIFO cost-reversal allocation exactly ONCE,
           // here, at the point that actually claims the quantity (mirrors
@@ -4360,13 +4484,14 @@ export class SalesService {
           if (sourceId && dcItem.productId) {
             const product = await tx.product.findUnique({ where: { id: dcItem.productId } });
             if (product?.sku) {
-              const sourceItem = await tx.inventoryItem.findFirst({ where: { franchiseId: sourceId, sku: product.sku } });
+              const sourceItem = await tx.inventoryItem.findFirst({ where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) } });
               if (sourceItem) {
+                const factor = await baseUnitFactor(tx, sourceItem.id, dcItem.unit);
                 const result = await SalesService._computeReturnFifoAllocation(tx, {
                   itemId: sourceItem.id,
-                  refs: [{ referenceType: 'DELIVERY_CHALLAN', referenceId: challan.id }],
-                  alreadyReturnedQty: already,
-                  returnQty: reqItem.quantity,
+                  refs: issueRefs,
+                  alreadyReturnedQty: already * factor,
+                  returnQty: reqItem.quantity * factor,
                 });
                 costProvenance = result.provenance;
                 costAllocation = result.allocation;
@@ -4427,6 +4552,7 @@ export class SalesService {
       if (ret.status === 'RECEIVED') return tx.deliveryChallanReturn.findUnique({ where: { id: returnId }, include: { items: true } }); // idempotent no-op
 
       const sourceId = ret.challan.sourceFranchiseId || (await FranchiseService.getHqFranchiseOrNull())?.id;
+      const issueRefs = await challanIssueRefs(tx, ret.challan);
 
       for (const cond of itemConditions) {
         const item = ret.items.find(i => i.id === cond.returnItemId);
@@ -4436,8 +4562,22 @@ export class SalesService {
 
         const product = await tx.product.findUnique({ where: { id: item.productId } });
         if (!product || !product.sku) continue;
-        const sourceItem = await tx.inventoryItem.findFirst({ where: { franchiseId: sourceId, sku: product.sku } });
+        const sourceItem = await tx.inventoryItem.findFirst({ where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) } });
         if (!sourceItem) continue;
+        const baseQty = item.quantity * await baseUnitFactor(tx, sourceItem.id, item.unit);
+
+        // This challan has not been invoiced, so its goods were never taken
+        // out of stock. Good ones need no entry; unusable ones are written off.
+        if (!issueRefs.length) {
+          const writeOff = cond.condition === 'GOOD' ? 0 : Math.min(baseQty, Math.max(0, sourceItem.currentStock));
+          if (writeOff > 0) {
+            await InventoryService.stockOut({
+              itemId: sourceItem.id, quantity: writeOff, type: 'WASTE_OUT', referenceType: 'DELIVERY_CHALLAN_RETURN', referenceId: ret.id,
+              note: `${cond.condition} goods returned on ${ret.returnNumber} (DC ${ret.challan.challanNumber})`, userId,
+            }, tx as any);
+          }
+          continue;
+        }
 
         // Recall override: same rule as restoreStockForReturnOrder — a
         // return that traces back to a recalled ProductBatch must never
@@ -4446,18 +4586,14 @@ export class SalesService {
         // rows are tagged referenceType 'DELIVERY_CHALLAN' / referenceId =
         // challan id, so that's what this looks up against.
         const { RecallService } = require('../production/recall.service');
-        const recallHit = await RecallService.findRecallForSoldItem(tx, {
-          referenceType: 'DELIVERY_CHALLAN',
-          referenceId: ret.challan.id,
-          inventoryItemId: sourceItem.id,
-        });
+        const recallHit = await SalesService._recallForRefs(tx, issueRefs, sourceItem.id);
         if (recallHit) {
           await RecallService.recordRecallAffectedReturn(tx, {
             recallId: recallHit.recallId,
             productBatchId: recallHit.productBatchId,
             allRecalledProductBatchIds: recallHit.allRecalledProductBatchIds,
             inventoryItemId: sourceItem.id,
-            quantity: item.quantity,
+            quantity: baseQty,
             userId,
             source: 'DELIVERY_CHALLAN_RETURN',
             sourceId: ret.id,
@@ -4498,16 +4634,12 @@ export class SalesService {
             // behavior (new batch/plain stockIn at current cost), just
             // relabeled SALES_RETURN_IN instead of PURCHASE_IN so it's never
             // confused with a real purchase, and never fabricates a cost.
-            const sourceProductBatchId = await RecallService.resolveSingleSourceProductBatchId(tx, {
-              referenceType: 'DELIVERY_CHALLAN',
-              referenceId: ret.challan.id,
-              inventoryItemId: sourceItem.id,
-            });
+            const sourceProductBatchId = await SalesService._singleSourceBatch(tx, issueRefs, sourceItem.id);
             if (sourceProductBatchId) {
               await InventoryService.recordMovement(tx, {
                 itemId: sourceItem.id,
                 type: 'SALES_RETURN_IN',
-                quantity: item.quantity,
+                quantity: baseQty,
                 referenceType: 'DELIVERY_CHALLAN_RETURN',
                 referenceId: ret.id,
                 note: `Received GOOD condition return ${ret.returnNumber} (DC ${ret.challan.challanNumber}) — cost provenance unavailable, restored at current cost`,
@@ -4521,7 +4653,7 @@ export class SalesService {
             } else {
               await InventoryService.stockIn({
                 itemId: sourceItem.id,
-                quantity: item.quantity,
+                quantity: baseQty,
                 type: 'SALES_RETURN_IN',
                 referenceType: 'DELIVERY_CHALLAN_RETURN',
                 referenceId: ret.id,
@@ -4682,8 +4814,11 @@ export class SalesService {
         inventoryBatchId?: string | null;
         lotNumber?: string | null;
       }> = [];
+      // Normally a challan's goods leave stock here; one that already issued
+      // them when it was dispatched must not issue them again.
+      const alreadyIssued = (await challanIssueRefs(tx, challan)).length > 0;
 
-      for (const itemData of orderItemsData) {
+      for (const itemData of alreadyIssued ? [] : orderItemsData) {
         if (!itemData.productId) continue;
         const prod = allProducts.find(p => p.id === itemData.productId);
         let invItem: any = null;
@@ -4765,8 +4900,8 @@ export class SalesService {
       const order = await tx.order.create({
         data: {
           invoiceNum,
-          partyType: challan.dealerId ? 'DEALER' : 'CUSTOMER',
-          partyId: challan.dealerId || challan.customerId,
+          partyType: challan.dealerId ? 'DEALER' : challan.franchiseId ? 'FRANCHISE' : 'CUSTOMER',
+          partyId: challan.dealerId || challan.franchiseId || challan.customerId,
           customerId: challan.customerId,
           franchiseId: sellerFranchiseId,
           orderType: 'DINE_IN',
@@ -4797,6 +4932,8 @@ export class SalesService {
           notes: challan.notes
         }
       });
+
+      await postConvertedSale(tx, order);
 
       // Deduct inventory once for the completed sale. A line carrying the
       // challan's lot is deducted from that exact lot (locked + re-checked).
@@ -4891,6 +5028,13 @@ export class SalesService {
     }
   }
 
+  /** Whether this challan itself took goods out of stock. */
+  private static async challanMovedStock(tx: any, challanId: string): Promise<boolean> {
+    return (await tx.stockMovement.count({
+      where: { referenceType: { in: ['DELIVERY_CHALLAN', 'INVOICE_FULFILMENT'] }, referenceId: challanId, quantity: { lt: 0 } },
+    })) > 0;
+  }
+
   private static async receiveChallanStock(challan: any, userId: string, tx: any = prisma) {
     if (!challan.franchiseId) return; // if sent to customer/dealer directly, no receipt stock to handle (see section 21)
 
@@ -4939,7 +5083,7 @@ export class SalesService {
       if (!product || !product.sku) continue;
 
       const sourceItem = await tx.inventoryItem.findFirst({
-        where: { franchiseId: sourceId, sku: product.sku }
+        where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) }
       });
 
       if (sourceItem) {
