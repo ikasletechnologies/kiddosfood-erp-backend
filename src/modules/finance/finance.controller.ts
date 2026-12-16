@@ -418,10 +418,10 @@ export class FinanceController {
       const user = (req as any).user;
       const franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
 
-      const expense = await FinanceService.addExpense({ ...req.body, franchiseId });
+      const expense = await FinanceService.addExpense({ ...req.body, franchiseId, createdBy: user?.fullName || user?.email || 'System' });
       res.status(201).json(expense);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 

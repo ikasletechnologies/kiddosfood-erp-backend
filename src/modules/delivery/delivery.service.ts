@@ -32,9 +32,10 @@ export class DeliveryService {
     throw new Error('Invalid OTP');
   }
 
-  static async getActiveDeliveries() {
+  static async getActiveDeliveries(franchiseId?: string) {
     return prisma.delivery.findMany({
       where: {
+        ...(franchiseId ? { order: { franchiseId } } : {}),
         status: { in: ['PENDING', 'ASSIGNED', 'IN_TRANSIT'] }
       },
       include: {

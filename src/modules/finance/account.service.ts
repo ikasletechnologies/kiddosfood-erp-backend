@@ -243,6 +243,13 @@ export class AccountService {
    * Validate account eligibility for a payment mode.
    * Throws PaymentValidationError with machine-readable codes on any failure.
    */
+  /** The franchise id of a branch; undefined for HQ, whose accounts may carry its id or none. */
+  static async branchOnly(franchiseId: string | null | undefined, db: any = prisma): Promise<string | undefined> {
+    if (!franchiseId) return undefined;
+    const franchise = await db.franchise.findUnique({ where: { id: franchiseId }, select: { isHQ: true } });
+    return franchise && !franchise.isHQ ? franchiseId : undefined;
+  }
+
   static async validateAccountForPayment(
     paymentMode: string,
     sourceAccount?: string,
@@ -251,7 +258,18 @@ export class AccountService {
     tx?: any
   ) {
     const db = tx || prisma;
-    const modeUpper = (paymentMode || '').toUpperCase();
+    const modeUpper = (paymentMode || '').trim().toUpperCase().replace(/\s+/g, '_');
+
+    // A branch's money moves only through the branch's own accounts.
+    if (franchiseId && sourceAccount && sourceAccount.length > 20) {
+      const [branch, chosen] = await Promise.all([
+        db.franchise.findUnique({ where: { id: franchiseId }, select: { isHQ: true } }),
+        db.account.findUnique({ where: { id: sourceAccount }, select: { franchiseId: true } }),
+      ]);
+      if (branch && !branch.isHQ && chosen && chosen.franchiseId !== franchiseId) {
+        throw new PaymentValidationError('INVALID_ACCOUNT_FOR_PAYMENT_MODE', 'The selected account does not belong to this franchise.');
+      }
+    }
 
     // 1. CASH Mode
     if (modeUpper === 'CASH') {

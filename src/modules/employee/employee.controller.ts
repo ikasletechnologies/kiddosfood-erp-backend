@@ -8,7 +8,8 @@ export class EmployeeController {
     try {
       const employees = await EmployeeService.getAll({
         department: req.query.department as string,
-        search: req.query.search as string
+        search: req.query.search as string,
+        franchiseId: req.query.franchiseId as string | undefined
       });
       res.json(employees);
     } catch (error: any) {
@@ -87,7 +88,8 @@ export class EmployeeController {
       const leaves = await EmployeeService.getLeaves({
         employeeId: req.query.employeeId as string,
         status: req.query.status as string,
-        leaveTypeId: req.query.leaveTypeId as string
+        leaveTypeId: req.query.leaveTypeId as string,
+        franchiseId: req.query.franchiseId as string | undefined
       });
       res.json(leaves);
     } catch (error: any) {
@@ -132,7 +134,7 @@ export class EmployeeController {
 
   static async getShifts(req: Request, res: Response) {
     try {
-      const shifts = await EmployeeService.getShifts();
+      const shifts = await EmployeeService.getShifts(req.query.franchiseId as string | undefined);
       res.json(shifts);
     } catch (error: any) {
       const status = error.statusCode || 500;
@@ -194,7 +196,8 @@ export class EmployeeController {
       const result = await EmployeeService.getAttendance({
         employeeId: employeeId as string,
         startDate: startDate as string,
-        endDate: endDate as string
+        endDate: endDate as string,
+        franchiseId: req.query.franchiseId as string | undefined
       });
       res.json(result);
     } catch (error: any) {

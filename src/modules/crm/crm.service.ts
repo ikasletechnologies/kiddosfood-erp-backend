@@ -1,12 +1,21 @@
 import prisma from '../../lib/prisma';
 import { LeadStatus } from '@prisma/client';
 
+// A lead or form belongs to the franchise of the people on it: CRM records
+// name their creator and assignee, not a franchise.
+async function branchScope(franchiseId?: string): Promise<{ lead: any; form: any }> {
+  if (!franchiseId) return { lead: {}, form: {} };
+  const ids = (await prisma.user.findMany({ where: { franchiseId }, select: { id: true } })).map(u => u.id);
+  return { lead: { AND: [{ OR: [{ creatorId: { in: ids } }, { assigneeId: { in: ids } }] }] }, form: { creatorId: { in: ids } } };
+}
+
 export class CRMService {
   // ─── Pipelines ──────────────────────────────────────────────────────────────
 
-  static async getAllPipelines() {
+  static async getAllPipelines(franchiseId?: string) {
+    const scope = await branchScope(franchiseId);
     const pipelines = await prisma.pipeline.findMany({
-      include: { leads: true, crmForms: true },
+      include: { leads: { where: scope.lead }, crmForms: { where: scope.form } },
       orderBy: { createdAt: 'asc' }
     });
 
@@ -48,9 +57,11 @@ export class CRMService {
     status?: LeadStatus;
     search?: string;
     assigneeId?: string;
+    franchiseId?: string;
   }) {
     return prisma.lead.findMany({
       where: {
+        ...(await branchScope(filters.franchiseId)).lead,
         ...(filters.pipelineId ? { pipelineId: filters.pipelineId } : {}),
         ...(filters.status ? { status: filters.status } : {}),
         ...(filters.assigneeId ? { assigneeId: filters.assigneeId } : {}),
@@ -158,9 +169,10 @@ export class CRMService {
 
   // ─── Forms ───────────────────────────────────────────────────────────────────
 
-  static async getForms(filters: { pipelineId?: string; status?: string }) {
+  static async getForms(filters: { pipelineId?: string; status?: string; franchiseId?: string }) {
     return prisma.cRMForm.findMany({
       where: {
+        ...(await branchScope(filters.franchiseId)).form,
         ...(filters.pipelineId ? { pipelineId: filters.pipelineId } : {}),
         ...(filters.status && typeof filters.status === 'string' && filters.status !== 'All'
           ? { status: filters.status.toUpperCase() }
@@ -193,8 +205,9 @@ export class CRMService {
     dateFrom?: string;
     dateTo?: string;
     assigneeId?: string;
+    franchiseId?: string;
   }) {
-    const where: any = {};
+    const where: any = { ...(await branchScope(filters.franchiseId)).lead };
     if (filters.pipelineId) where.pipelineId = filters.pipelineId;
     if (filters.dateFrom || filters.dateTo) {
       where.createdAt = {
@@ -244,8 +257,8 @@ export class CRMService {
     });
   }
 
-  static async getTeamSalesReport(filters: { pipelineId?: string; dateFrom?: string; dateTo?: string }) {
-    const where: any = {};
+  static async getTeamSalesReport(filters: { pipelineId?: string; dateFrom?: string; dateTo?: string; franchiseId?: string }) {
+    const where: any = { ...(await branchScope(filters.franchiseId)).lead };
     if (filters.pipelineId) where.pipelineId = filters.pipelineId;
     if (filters.dateFrom || filters.dateTo) {
       where.createdAt = {
@@ -277,8 +290,8 @@ export class CRMService {
     });
   }
 
-  static async getClientPerformanceReport(filters: { pipelineId?: string; dateFrom?: string; dateTo?: string }) {
-    const where: any = {};
+  static async getClientPerformanceReport(filters: { pipelineId?: string; dateFrom?: string; dateTo?: string; franchiseId?: string }) {
+    const where: any = { ...(await branchScope(filters.franchiseId)).lead };
     if (filters.pipelineId) where.pipelineId = filters.pipelineId;
     if (filters.dateFrom || filters.dateTo) {
       where.createdAt = {

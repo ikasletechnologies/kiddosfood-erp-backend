@@ -1,6 +1,7 @@
 import prisma from '../../lib/prisma';
 import { ChequeStatus, ChequeType } from '@prisma/client';
 import { FinanceService } from './finance.service';
+import { AccountService } from './account.service';
 
 export class ChequeService {
   static async getAll(franchiseId?: string) {
@@ -53,6 +54,10 @@ export class ChequeService {
         status: 'PAID',
         sourceAccount: clearingAccountId,
         method: 'CHEQUE',
+        franchiseId: await AccountService.branchOnly(cheque.franchiseId),
+        chequeNumber: cheque.chequeNumber,
+        chequeDate: cheque.dueDate,
+        bankName: cheque.bankName,
         sourceModule: 'MANUAL',
         linkedDocType: 'DIRECT',
         linkedDocId: cheque.id,

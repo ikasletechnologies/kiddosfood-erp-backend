@@ -63,6 +63,7 @@ import FranchiseDocumentRoutes from './modules/franchise/franchise-document.rout
 import {documentJsonLimit} from './modules/franchise/franchise-document.validation';
 import bcrypt from 'bcryptjs';
 import prisma from './lib/prisma';
+import { fromBody, ownFranchiseOnly, ownParty, owns } from './middleware/branch-scope.middleware';
 
 console.log('📦 BACKEND APP INITIALIZING...');
 
@@ -105,7 +106,7 @@ app.get('/health', async (_req: Request, res: Response) => {
 app.get('/api/warehouses/next-code', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.getNextWarehouseCode);
 app.get('/api/warehouses', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.getWarehouses);
 app.post('/api/warehouses', (req, res, next) => { console.log('🎯 WAREHOUSE POST ROUTE HIT'); next(); }, authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.createWarehouse);
-app.get('/api/warehouses/:id/stock', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.getWarehouseStock);
+app.get('/api/warehouses/:id/stock', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('warehouse'), InventoryController.getWarehouseStock);
 app.patch('/api/warehouses/:id', authenticate, authorizeRole(['SUPER_ADMIN']), InventoryController.updateWarehouse);
 app.delete('/api/warehouses/:id', authenticate, authorizeRole(['SUPER_ADMIN']), InventoryController.deleteWarehouse);
 
@@ -295,7 +296,7 @@ app.patch('/api/production/:id/status', authenticate, authorizeRole(['SUPER_ADMI
 // Logistics (Stock Requests & Transfers)
 app.get('/api/logistics/requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.getRequests);
 app.post('/api/logistics/requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.createRequest);
-app.patch('/api/logistics/requests/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.approveRequest);
+app.patch('/api/logistics/requests/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), LogisticsController.approveRequest);
 
 app.get('/api/logistics/transfers', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.getTransfers);
 app.get('/api/logistics/transfers/in-transit', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.getInTransit);
@@ -304,9 +305,9 @@ app.patch('/api/logistics/transfers/:id/dispatch', authenticate, authorizeRole([
 app.patch('/api/logistics/transfers/:id/complete', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.completeTransfer);
 
 // Delivery & Logistics
-app.get('/api/delivery/active', authenticate, authorizeRole(['FRANCHISE_ADMIN']), DeliveryController.getActive);
-app.post('/api/delivery/update', authenticate, authorizeRole(['FRANCHISE_ADMIN']), DeliveryController.update);
-app.post('/api/delivery/verify', authenticate, authorizeRole(['FRANCHISE_ADMIN']), DeliveryController.verify);
+app.get('/api/delivery/active', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, DeliveryController.getActive);
+app.post('/api/delivery/update', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('delivery', fromBody('id')), DeliveryController.update);
+app.post('/api/delivery/verify', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('delivery', fromBody('id')), DeliveryController.verify);
 
 
 
@@ -315,7 +316,7 @@ app.get('/api/finance/pl', authenticate, authorizeRole(['FRANCHISE_ADMIN']), Fin
 app.post('/api/finance/expense', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.addExpense);
 app.get('/api/finance/invoices/outstanding', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getOutstandingInvoices);
 app.get('/api/finance/invoices', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.getInvoices);
-app.post('/api/finance/invoices', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.createInvoice);
+app.post('/api/finance/invoices', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownParty, FinanceController.createInvoice);
 app.get('/api/finance/cash-flow', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getCashFlow);
 
 // Drafts
@@ -325,7 +326,7 @@ app.delete('/api/drafts/:id', authenticate, DraftsController.deleteDraft);
 
 // Accounting (New Frontend mapping)
 app.get('/api/accounting/expenses', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.getExpenses);
-app.get('/api/accounting/expenses/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.getExpenseDetails);
+app.get('/api/accounting/expenses/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('expense'), FinanceController.getExpenseDetails);
 app.post('/api/accounting/expenses', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.addExpense);
 app.post('/api/accounting/expenses/:id/payment', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.recordExpensePayment);
 app.delete('/api/accounting/expenses/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.cancelExpense);
@@ -333,13 +334,13 @@ app.get('/api/accounting/payments', authenticate, authorizeRole(['FRANCHISE_ADMI
 app.post('/api/accounting/payments', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.recordPayment);
 app.post('/api/accounting/payments/:id/cancel', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.cancelPayment);
 app.post('/api/accounting/transfers', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.transferFunds);
-app.get('/api/accounting/ledger-summary', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FinanceController.getLedgerSummary);
+app.get('/api/accounting/ledger-summary', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, FinanceController.getLedgerSummary);
 
 // Accounts management
 app.get('/api/accounts', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AccountController.getAll);
-app.get('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AccountController.getById);
+app.get('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('account'), AccountController.getById);
 app.post('/api/accounts', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AccountController.create);
-app.delete('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AccountController.delete);
+app.delete('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('account'), AccountController.delete);
 
 // Dashboard
 app.get('/api/dashboard/summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), DashboardController.getSummary);
@@ -348,7 +349,7 @@ app.get('/api/dashboard/summary', authenticate, authorizeRole(['SUPER_ADMIN', 'F
 app.get('/api/cheques', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ChequeController.findAll);
 app.get('/api/cheques/stats', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ChequeController.getStats);
 app.post('/api/cheques', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ChequeController.create);
-app.patch('/api/cheques/:id/status', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ChequeController.updateStatus);
+app.patch('/api/cheques/:id/status', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('cheque'), ChequeController.updateStatus);
 
 // Phase 5 & 7 Reports (Consolidated)
 app.get('/api/reports/sales', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getSalesReport);
@@ -425,10 +426,10 @@ app.get('/api/reports/tds-payable', authenticate, authorizeRole(['SUPER_ADMIN', 
 app.get('/api/reports/tds-receivable', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getTdsReceivable);
 
 // Phase 7 Analytics
-app.get('/api/analytics/product-performance', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AnalyticsController.getProductPerformance);
-app.get('/api/analytics/payment-distribution', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AnalyticsController.getPaymentDistribution);
-app.get('/api/analytics/wastage-summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AnalyticsController.getWastageSummary);
-app.get('/api/analytics/daily-sales', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AnalyticsController.getDailySalesSummary);
+app.get('/api/analytics/product-performance', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownFranchiseOnly, AnalyticsController.getProductPerformance);
+app.get('/api/analytics/payment-distribution', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownFranchiseOnly, AnalyticsController.getPaymentDistribution);
+app.get('/api/analytics/wastage-summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownFranchiseOnly, AnalyticsController.getWastageSummary);
+app.get('/api/analytics/daily-sales', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownFranchiseOnly, AnalyticsController.getDailySalesSummary);
 
 // GST Verification (proxies GSTVerify — API key stays server-side; results cached in gstinCache)
 app.get('/api/gst/verify/:gstin', authenticate, GstController.verify);
@@ -514,6 +515,7 @@ app.post('/api/franchise/fulfill', authenticate, authorizeRole(['SUPER_ADMIN']),
 app.get('/api/franchise/transfers', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getAllTransfers);
 app.patch('/api/franchise/transfers/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.updateTransferStatus);
 app.use('/api/franchise/:id/documents', FranchiseDocumentRoutes);
+app.get('/api/franchise/product-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getProductRequests);
 app.get('/api/franchise/:id/photo', authenticate, authorizeRole(['SUPER_ADMIN','FRANCHISE_ADMIN']), FranchiseController.getPhoto);
 app.get('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getOne);
 app.post('/api/franchise/:id/verify-password', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.verifyDashboardPassword);
@@ -521,7 +523,6 @@ app.patch('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRA
 app.delete('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.deleteFranchise);
 
 // Franchise Product Requests (franchise → home house)
-app.get('/api/franchise/product-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getProductRequests);
 app.post('/api/franchise/product-requests', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FranchiseController.createProductRequest);
 app.patch('/api/franchise/product-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.updateProductRequest);
 app.delete('/api/franchise/product-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.deleteProductRequest);
@@ -536,11 +537,11 @@ app.put('/api/settings/finished-goods-low-stock', authenticate, authorizeRole(['
 app.get('/api/settings', authenticate, authorizeRole(['SUPER_ADMIN']), SettingsController.getAll);
 app.post('/api/settings', authenticate, authorizeRole(['SUPER_ADMIN']), SettingsController.setSetting);
 app.get('/api/settings/company', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SettingsController.getCompanyProfile);
-app.patch('/api/settings/company', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SettingsController.updateCompanyProfile);
+app.patch('/api/settings/company', authenticate, authorizeRole(['SUPER_ADMIN']), SettingsController.updateCompanyProfile);
 app.get('/api/audit/logs', authenticate, authorizeRole(['SUPER_ADMIN']), AuditController.getLogs);
 
 // POS (frontend-facing aliases with recipeId→productId resolution + auto loyalty)
-app.post('/api/pos/checkout', authenticate, authorizeRole(['FRANCHISE_ADMIN']), POSController.checkout);
+app.post('/api/pos/checkout', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownParty, POSController.checkout);
 // Estimated bill profit/loss (read-only; cost visible only to allowed roles).
 app.post('/api/pos/profitability', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ProfitabilityController.estimatePos);
 app.get('/api/pos/orders', authenticate, authorizeRole(['FRANCHISE_ADMIN']), POSController.getOrders);
@@ -557,10 +558,10 @@ app.patch('/api/kds/orders/:id/status', authenticate, authorizeRole(['FRANCHISE_
 // Customers
 app.get('/api/customers', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.getAll);
 app.post('/api/customers', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.create);
-app.get('/api/customers/ledger-summary', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.getLedgerSummary);
+app.get('/api/customers/ledger-summary', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CustomerController.getLedgerSummary);
 app.get('/api/customers/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.getOne);
 app.patch('/api/customers/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.update);
-app.get('/api/customers/:id/history', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.getHistory);
+app.get('/api/customers/:id/history', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('customer'), CustomerController.getHistory);
 app.get('/api/customers/:id/items', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.getItemHistory);
 app.delete('/api/customers/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CustomerController.delete);
 
@@ -569,14 +570,14 @@ app.use('/api/dealers', DealerRoutes);
 app.use('/api/business-partners', BusinessPartnerRoutes);
 
 // Loyalty & Rewards
-app.get('/api/loyalty/:customerId', authenticate, authorizeRole(['FRANCHISE_ADMIN']), LoyaltyController.getLoyalty);
-app.post('/api/loyalty/add-points', authenticate, authorizeRole(['FRANCHISE_ADMIN']), LoyaltyController.addPoints);
-app.post('/api/loyalty/redeem', authenticate, authorizeRole(['FRANCHISE_ADMIN']), LoyaltyController.redeem);
+app.get('/api/loyalty/:customerId', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('customer', req => req.params.customerId), LoyaltyController.getLoyalty);
+app.post('/api/loyalty/add-points', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('customer', fromBody('customerId')), LoyaltyController.addPoints);
+app.post('/api/loyalty/redeem', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('customer', fromBody('customerId')), LoyaltyController.redeem);
 
 // Waste & Loss
 app.get('/api/waste', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), WasteController.getAll);
 app.get('/api/waste/summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), WasteController.getSummary);
-app.get('/api/waste/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), WasteController.getOne);
+app.get('/api/waste/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('waste'), WasteController.getOne);
 app.post('/api/waste', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), WasteController.create);
 
 // Alerts System
@@ -599,103 +600,103 @@ app.use('/api/chat', ChatRoutes);
 app.use('/api/setup', SetupRoutes);
 
 // CRM — Pipelines
-app.get('/api/crm/pipelines', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getPipelines);
-app.post('/api/crm/pipelines', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.createPipeline);
-app.patch('/api/crm/pipelines/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.updatePipeline);
-app.delete('/api/crm/pipelines/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.deletePipeline);
+app.get('/api/crm/pipelines', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CRMController.getPipelines);
+app.post('/api/crm/pipelines', authenticate, authorizeRole(['SUPER_ADMIN']), CRMController.createPipeline);
+app.patch('/api/crm/pipelines/:id', authenticate, authorizeRole(['SUPER_ADMIN']), CRMController.updatePipeline);
+app.delete('/api/crm/pipelines/:id', authenticate, authorizeRole(['SUPER_ADMIN']), CRMController.deletePipeline);
 
 // CRM — Leads
-app.get('/api/crm/leads', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getLeads);
+app.get('/api/crm/leads', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CRMController.getLeads);
 app.post('/api/crm/leads', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.createLead);
-app.get('/api/crm/leads/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getLead);
-app.patch('/api/crm/leads/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.updateLead);
-app.delete('/api/crm/leads/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.deleteLead);
+app.get('/api/crm/leads/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('lead'), CRMController.getLead);
+app.patch('/api/crm/leads/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('lead'), CRMController.updateLead);
+app.delete('/api/crm/leads/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('lead'), CRMController.deleteLead);
 
 // CRM — Forms
-app.get('/api/crm/forms', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getForms);
+app.get('/api/crm/forms', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CRMController.getForms);
 app.post('/api/crm/forms', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.createForm);
-app.patch('/api/crm/forms/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.updateForm);
-app.delete('/api/crm/forms/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.deleteForm);
+app.patch('/api/crm/forms/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('form'), CRMController.updateForm);
+app.delete('/api/crm/forms/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('form'), CRMController.deleteForm);
 
 // CRM — Reports
-app.get('/api/crm/reports/lead-source', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getLeadSourceReport);
-app.get('/api/crm/reports/team-sales', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getTeamSalesReport);
-app.get('/api/crm/reports/client-performance', authenticate, authorizeRole(['FRANCHISE_ADMIN']), CRMController.getClientPerformanceReport);
+app.get('/api/crm/reports/lead-source', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CRMController.getLeadSourceReport);
+app.get('/api/crm/reports/team-sales', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CRMController.getTeamSalesReport);
+app.get('/api/crm/reports/client-performance', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, CRMController.getClientPerformanceReport);
 
 
 // ─── Employee Management ──────────────────────────────────────────────────────
-app.get('/api/employees', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getAll);
+app.get('/api/employees', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, EmployeeController.getAll);
 app.post('/api/employees', authenticate, authorizeRole(['SUPER_ADMIN']), EmployeeController.create);
-app.get('/api/employees/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getOne);
-app.patch('/api/employees/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.update);
+app.get('/api/employees/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee'), EmployeeController.getOne);
+app.patch('/api/employees/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee'), EmployeeController.update);
 
-app.get('/api/employees/:id/shifts', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getEmployeeShifts);
-app.post('/api/employees/:id/clock-in', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.clockIn);
-app.post('/api/employees/:id/clock-out', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.clockOut);
-app.get('/api/attendance', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getAttendance);
+app.get('/api/employees/:id/shifts', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee'), EmployeeController.getEmployeeShifts);
+app.post('/api/employees/:id/clock-in', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee'), EmployeeController.clockIn);
+app.post('/api/employees/:id/clock-out', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee'), EmployeeController.clockOut);
+app.get('/api/attendance', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, EmployeeController.getAttendance);
 
 app.get('/api/leave-types', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getLeaveTypes);
-app.post('/api/leave-types', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.createLeaveType);
-app.patch('/api/leave-types/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.updateLeaveType);
+app.post('/api/leave-types', authenticate, authorizeRole(['SUPER_ADMIN']), EmployeeController.createLeaveType);
+app.patch('/api/leave-types/:id', authenticate, authorizeRole(['SUPER_ADMIN']), EmployeeController.updateLeaveType);
 
-app.get('/api/leaves', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getLeaves);
-app.post('/api/leaves', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.applyLeave);
-app.patch('/api/leaves/:id/approve', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.approveLeave);
-app.get('/api/employees/:id/leave-balances', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getLeaveBalances);
+app.get('/api/leaves', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, EmployeeController.getLeaves);
+app.post('/api/leaves', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee', fromBody('employeeId')), EmployeeController.applyLeave);
+app.patch('/api/leaves/:id/approve', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('leave'), EmployeeController.approveLeave);
+app.get('/api/employees/:id/leave-balances', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee'), EmployeeController.getLeaveBalances);
 
-app.get('/api/shifts', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getShifts);
-app.post('/api/shifts', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.createShift);
-app.post('/api/shifts/assign', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.assignShift);
+app.get('/api/shifts', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, EmployeeController.getShifts);
+app.post('/api/shifts', authenticate, authorizeRole(['SUPER_ADMIN']), EmployeeController.createShift);
+app.post('/api/shifts/assign', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee', fromBody('employeeId')), EmployeeController.assignShift);
 
 // ─── Payroll ──────────────────────────────────────────────────────────────────
 app.get('/api/payroll/components', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getComponents);
-app.post('/api/payroll/components', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.createComponent);
-app.patch('/api/payroll/components/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.updateComponent);
+app.post('/api/payroll/components', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.createComponent);
+app.patch('/api/payroll/components/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.updateComponent);
 
 app.get('/api/payroll/structures', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getStructures);
-app.post('/api/payroll/structures', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.createStructure);
+app.post('/api/payroll/structures', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.createStructure);
 app.get('/api/payroll/structures/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getStructure);
-app.patch('/api/payroll/structures/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.updateStructure);
+app.patch('/api/payroll/structures/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.updateStructure);
 
 app.get('/api/payroll/runs', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getPayrolls);
-app.post('/api/payroll/runs', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.createPayroll);
-app.post('/api/payroll/runs/:id/process', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.processPayroll);
+app.post('/api/payroll/runs', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.createPayroll);
+app.post('/api/payroll/runs/:id/process', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.processPayroll);
 
-app.get('/api/payroll/payslips', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getPayslips);
-app.post('/api/payroll/payslips', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.createManualPayslip);
-app.get('/api/payroll/payslips/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getPayslip);
-app.patch('/api/payroll/payslips/:id/mark-paid', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.markPaid);
+app.get('/api/payroll/payslips', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, PayrollController.getPayslips);
+app.post('/api/payroll/payslips', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('employee', fromBody('employeeId')), PayrollController.createManualPayslip);
+app.get('/api/payroll/payslips/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('payslip'), PayrollController.getPayslip);
+app.patch('/api/payroll/payslips/:id/mark-paid', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('payslip'), PayrollController.markPaid);
 
 // ─── Sales Module ─────────────────────────────────────────────────────────────
 app.get('/api/sales/quotations', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getQuotations);
-app.post('/api/sales/quotations', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.createQuotation);
-app.get('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getQuotation);
-app.patch('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateQuotation);
-app.put('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateQuotation);
-app.post('/api/sales/quotations/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertQuotation);
-app.post('/api/sales/quotations/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertQuotationToSale);
-app.post('/api/sales/quotations/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertQuotationToSalesOrder);
-app.post('/api/estimates/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertQuotationToSale);
-app.post('/api/estimates/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertQuotationToSalesOrder);
+app.post('/api/sales/quotations', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, SalesController.createQuotation);
+app.get('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.getQuotation);
+app.patch('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), ownParty, SalesController.updateQuotation);
+app.put('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), ownParty, SalesController.updateQuotation);
+app.post('/api/sales/quotations/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotation);
+app.post('/api/sales/quotations/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotationToSale);
+app.post('/api/sales/quotations/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotationToSalesOrder);
+app.post('/api/estimates/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotationToSale);
+app.post('/api/estimates/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotationToSalesOrder);
 
 app.get('/api/sales/orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getSalesOrders);
 // Estimated order profit/loss (read-only; cost visible only to allowed roles).
 app.post('/api/sales/orders/profitability', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProfitabilityController.estimateSalesOrder);
-app.post('/api/sales/orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.createSalesOrder);
-app.get('/api/sales/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getSalesOrder);
-app.patch('/api/sales/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateSalesOrder);
-app.put('/api/sales/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateSalesOrder);
-app.post('/api/sales/orders/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertSalesOrder);
-app.post('/api/sales/orders/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertSalesOrderToSale);
+app.post('/api/sales/orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, SalesController.createSalesOrder);
+app.get('/api/sales/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('salesOrder'), SalesController.getSalesOrder);
+app.patch('/api/sales/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('salesOrder'), ownParty, SalesController.updateSalesOrder);
+app.put('/api/sales/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('salesOrder'), ownParty, SalesController.updateSalesOrder);
+app.post('/api/sales/orders/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('salesOrder'), SalesController.convertSalesOrder);
+app.post('/api/sales/orders/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('salesOrder'), SalesController.convertSalesOrderToSale);
 
 app.get('/api/sales/proforma-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getProformaInvoices);
-app.get('/api/sales/proforma-invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getProformaInvoice);
-app.post('/api/sales/proforma-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.createProformaInvoice);
-app.put('/api/sales/proforma-invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateProformaInvoice);
-app.patch('/api/sales/proforma-invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateProformaInvoice);
-app.put('/api/sales/proforma-invoices/:id/status', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateProformaStatus);
-app.post('/api/sales/proforma-invoices/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertProformaInvoice);
-app.post('/api/sales/proforma-invoices/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertProformaToSalesOrder);
+app.get('/api/sales/proforma-invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('proforma'), SalesController.getProformaInvoice);
+app.post('/api/sales/proforma-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, SalesController.createProformaInvoice);
+app.put('/api/sales/proforma-invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('proforma'), ownParty, SalesController.updateProformaInvoice);
+app.patch('/api/sales/proforma-invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('proforma'), ownParty, SalesController.updateProformaInvoice);
+app.put('/api/sales/proforma-invoices/:id/status', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('proforma'), SalesController.updateProformaStatus);
+app.post('/api/sales/proforma-invoices/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('proforma'), SalesController.convertProformaInvoice);
+app.post('/api/sales/proforma-invoices/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('proforma'), SalesController.convertProformaToSalesOrder);
 
 app.get('/api/sales/invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getInvoices);
 app.get('/api/sales/invoices/batch-options', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getInvoiceBatchOptions);
@@ -733,7 +734,7 @@ app.post('/api/sales/invoices/:id/dispatch-selected', authenticate, authorizeRol
   try { const { InvoiceDispatchService } = await import('./modules/sales/invoice-dispatch.service'); res.json(await InvoiceDispatchService.post(req.params.id, (req as any).user)); }
   catch (e: any) { res.status(400).json({ error: e.message }); }
 });
-app.post('/api/sales/invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.createInvoice);
+app.post('/api/sales/invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, FinanceController.createInvoice);
 app.post('/api/sales/invoices/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.cancelInvoice);
 
 app.get('/api/sales/returns', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getReturnOrders);
@@ -745,10 +746,10 @@ app.post('/api/sales/returns/:id/refund', authenticate, authorizeRole(['SUPER_AD
 app.get('/api/sales/analytics', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getAnalytics);
 
 app.get('/api/sales/delivery-challans', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getDeliveryChallans);
-app.post('/api/sales/delivery-challans', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.createDeliveryChallan);
+app.post('/api/sales/delivery-challans', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, SalesController.createDeliveryChallan);
 app.get('/api/sales/delivery-challans/prefill-from-invoice/:orderId', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getDeliveryChallanPrefill);
 app.get('/api/sales/delivery-challans/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getDeliveryChallan);
-app.patch('/api/sales/delivery-challans/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.updateDeliveryChallan);
+app.patch('/api/sales/delivery-challans/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, SalesController.updateDeliveryChallan);
 app.delete('/api/sales/delivery-challans/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.deleteDeliveryChallan);
 app.post('/api/sales/delivery-challans/:id/deliver', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.markDeliveryChallanDelivered);
 app.post('/api/sales/delivery-challans/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertDeliveryChallanToSale);

@@ -3,6 +3,13 @@ import prisma from '../../lib/prisma';
 import { SalesService, SalesWorkflowError } from './sales.service';
 import { AppError } from '../../middleware/error.middleware';
 import { HQ_OWNER, isSuperAdmin, ownerKeyOf } from '../../utils/ownership.util';
+import { documentScope } from '../../middleware/branch-scope.middleware';
+
+/** The franchise a login sells as: always its own for a branch; HQ chooses (default: HQ). */
+const sellerOf = (req: Request): string | undefined => {
+  const user = (req as any).user;
+  return isSuperAdmin(user) ? (req.body?.franchiseId || undefined) : (user?.franchiseId || '__UNASSIGNED__');
+};
 
 export class SalesController {
   // ─── Quotations ──────────────────────────────────────────────────────────────
@@ -10,6 +17,7 @@ export class SalesController {
   static async getQuotations(req: Request, res: Response) {
     try {
       const quotations = await SalesService.getQuotations({
+        scope: await documentScope((req as any).user),
         status: req.query.status as string,
         customerId: req.query.customerId as string,
         search: req.query.search as string,
@@ -39,7 +47,7 @@ export class SalesController {
         return res.status(400).json({ error: 'Franchise users can only create estimates for Customers and Dealers.' });
       }
       const createdBy = user?.userId;
-      const quotation = await SalesService.createQuotation({ ...req.body, createdBy });
+      const quotation = await SalesService.createQuotation({ ...req.body, createdBy, sellerFranchiseId: sellerOf(req) });
       res.status(201).json(quotation);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
@@ -52,7 +60,7 @@ export class SalesController {
       if (user?.role === 'FRANCHISE_ADMIN' && req.body.partyType === 'FRANCHISE') {
         return res.status(400).json({ error: 'Franchise users can only create estimates for Customers and Dealers.' });
       }
-      const quotation = await SalesService.updateQuotation(req.params.id, req.body);
+      const quotation = await SalesService.updateQuotation(req.params.id, { ...req.body, sellerFranchiseId: sellerOf(req) });
       res.json(quotation);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
@@ -91,7 +99,7 @@ export class SalesController {
   static async convertQuotationToSale(req: Request, res: Response) {
     try {
       const createdBy = (req as any).user?.userId;
-      const result = await SalesService.convertQuotationToSale(req.params.id, createdBy, req.body);
+      const result = await SalesService.convertQuotationToSale(req.params.id, createdBy, { ...req.body, franchiseId: sellerOf(req) });
       res.status(201).json(result);
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });
@@ -103,6 +111,7 @@ export class SalesController {
   static async getSalesOrders(req: Request, res: Response) {
     try {
       const orders = await SalesService.getSalesOrders({
+        scope: await documentScope((req as any).user),
         status: req.query.status as string,
         customerId: req.query.customerId as string,
         search: req.query.search as string,
@@ -131,7 +140,7 @@ export class SalesController {
   static async createSalesOrder(req: Request, res: Response) {
     try {
       const createdBy = (req as any).user?.userId;
-      const order = await SalesService.createSalesOrder({ ...req.body, createdBy });
+      const order = await SalesService.createSalesOrder({ ...req.body, createdBy, sellerFranchiseId: sellerOf(req) });
       res.status(201).json(order);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
@@ -140,7 +149,7 @@ export class SalesController {
 
   static async updateSalesOrder(req: Request, res: Response) {
     try {
-      const order = await SalesService.updateSalesOrder(req.params.id, req.body);
+      const order = await SalesService.updateSalesOrder(req.params.id, { ...req.body, sellerFranchiseId: sellerOf(req) });
       res.json(order);
     } catch (error) {
       // Invalid/repeated workflow transitions are client errors (409), not crashes.
@@ -163,7 +172,7 @@ export class SalesController {
   static async convertSalesOrderToSale(req: Request, res: Response) {
     try {
       const createdBy = (req as any).user?.userId;
-      const result = await SalesService.convertSalesOrderToSale(req.params.id, createdBy, req.body);
+      const result = await SalesService.convertSalesOrderToSale(req.params.id, createdBy, { ...req.body, franchiseId: sellerOf(req) });
       res.status(201).json(result);
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });
@@ -175,6 +184,7 @@ export class SalesController {
   static async getProformaInvoices(req: Request, res: Response) {
     try {
       const proformas = await SalesService.getProformaInvoices({
+        scope: await documentScope((req as any).user),
         status: req.query.status as string,
         customerId: req.query.customerId as string,
         search: req.query.search as string,
@@ -201,7 +211,7 @@ export class SalesController {
   static async convertProformaInvoice(req: Request, res: Response) {
     try {
       const createdBy = (req as any).user?.userId;
-      const invoiceOrder = await SalesService.convertProformaToInvoice(req.params.id, createdBy);
+      const invoiceOrder = await SalesService.convertProformaToInvoice(req.params.id, createdBy, sellerOf(req));
       res.status(201).json(invoiceOrder);
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });
@@ -214,7 +224,7 @@ export class SalesController {
       if (user?.role === 'FRANCHISE_ADMIN' && req.body.partyType === 'FRANCHISE') {
         return res.status(400).json({ error: 'Franchise users can only create proforma invoices for Customers and Dealers.' });
       }
-      const data = { ...req.body, createdBy: user?.userId };
+      const data = { ...req.body, createdBy: user?.userId, sellerFranchiseId: sellerOf(req) };
       const proforma = await SalesService.createProformaInvoice(data);
       res.status(201).json(proforma);
     } catch (error) {
@@ -228,7 +238,7 @@ export class SalesController {
       if (user?.role === 'FRANCHISE_ADMIN' && req.body.partyType === 'FRANCHISE') {
         return res.status(400).json({ error: 'Franchise users can only create proforma invoices for Customers and Dealers.' });
       }
-      const proforma = await SalesService.updateProformaInvoice(req.params.id, req.body);
+      const proforma = await SalesService.updateProformaInvoice(req.params.id, { ...req.body, sellerFranchiseId: sellerOf(req) });
       res.json(proforma);
     } catch (error) {
       res.status(400).json({ error: (error as Error).message });

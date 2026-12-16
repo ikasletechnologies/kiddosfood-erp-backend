@@ -6,7 +6,7 @@ export class CRMController {
   // ─── Pipelines ──────────────────────────────────────────────────────────────
   static async getPipelines(req: Request, res: Response) {
     try {
-      const pipelines = await CRMService.getAllPipelines();
+      const pipelines = await CRMService.getAllPipelines(req.query.franchiseId as string | undefined);
       res.json(pipelines);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
@@ -44,6 +44,7 @@ export class CRMController {
   static async getLeads(req: Request, res: Response) {
     try {
       const leads = await CRMService.getLeads({
+        franchiseId: req.query.franchiseId as string | undefined,
         pipelineId: req.query.pipelineId as string,
         status: req.query.status as LeadStatus,
         search: req.query.search as string,
@@ -97,6 +98,7 @@ export class CRMController {
   static async getForms(req: Request, res: Response) {
     try {
       const forms = await CRMService.getForms({
+        franchiseId: req.query.franchiseId as string | undefined,
         pipelineId: req.query.pipelineId as string,
         status: req.query.status as string
       });
@@ -138,6 +140,7 @@ export class CRMController {
   static async getLeadSourceReport(req: Request, res: Response) {
     try {
       const data = await CRMService.getLeadSourceReport({
+        franchiseId: req.query.franchiseId as string | undefined,
         pipelineId: req.query.pipelineId as string,
         dateFrom: req.query.dateFrom as string,
         dateTo: req.query.dateTo as string,
@@ -152,6 +155,7 @@ export class CRMController {
   static async getTeamSalesReport(req: Request, res: Response) {
     try {
       const data = await CRMService.getTeamSalesReport({
+        franchiseId: req.query.franchiseId as string | undefined,
         pipelineId: req.query.pipelineId as string,
         dateFrom: req.query.dateFrom as string,
         dateTo: req.query.dateTo as string
@@ -165,6 +169,7 @@ export class CRMController {
   static async getClientPerformanceReport(req: Request, res: Response) {
     try {
       const data = await CRMService.getClientPerformanceReport({
+        franchiseId: req.query.franchiseId as string | undefined,
         pipelineId: req.query.pipelineId as string,
         dateFrom: req.query.dateFrom as string,
         dateTo: req.query.dateTo as string

@@ -345,6 +345,14 @@ export function resolvePaymentDate(value: unknown): Date | undefined {
   return d;
 }
 
+/** The screens send "BANK TRANSFER"; the stored value is BANK_TRANSFER. */
+function expensePaymentMode(mode: unknown): PaymentMode {
+  const key = String(mode || 'CASH').trim().toUpperCase().replace(/\s+/g, '_');
+  const value = key === 'BANK' ? 'BANK_TRANSFER' : key;
+  if (!(value in PaymentMode)) throw new AppError(`Unknown payment mode "${mode}".`, 400);
+  return value as PaymentMode;
+}
+
 export class FinanceService {
   /**
    * Automatically generate an Invoice for a completed order
@@ -650,7 +658,7 @@ export class FinanceService {
           sourceModule: 'EXPENSE',
           status: 'PAID',
           ...(filters.startDate || filters.endDate ? { createdAt: dateQuery } : {}),
-          // Linkage check (optional if sourceModule is enough)
+          ...(filters.franchiseId ? { account: { franchiseId: filters.franchiseId } } : {}),
         },
         _sum: { paidAmount: true }
       })
@@ -920,6 +928,7 @@ export class FinanceService {
   }
 
   static async addExpense(data: any) {
+    data = { ...data, amount: requirePositiveAmount(data.amount, 'Expense amount'), paymentMode: expensePaymentMode(data.paymentMode) };
     return prisma.$transaction(async (tx) => {
       // 1. Generate Expense Number
       const year = new Date().getFullYear();
@@ -958,6 +967,10 @@ export class FinanceService {
           flow: 'OUT',
           status: 'PAID',
           sourceAccount: data.accountId,
+          franchiseId: await AccountService.branchOnly(data.franchiseId, tx),
+          chequeNumber: data.chequeNumber,
+          chequeDate: data.chequeDate,
+          bankName: data.bankName,
           method: expense.paymentMode || 'CASH',
           sourceModule: 'EXPENSE',
           linkedDocType: 'EXPENSE_BILL',
@@ -971,8 +984,9 @@ export class FinanceService {
     });
   }
 
-  static async recordExpensePayment(expenseId: string, data: { amount: number, accountId: string, paymentMode: any, note?: string, createdBy?: string, actor?: ActingUser }) {
+  static async recordExpensePayment(expenseId: string, data: { amount: number, accountId: string, paymentMode: any, note?: string, createdBy?: string, actor?: ActingUser, chequeNumber?: string, chequeDate?: string, bankName?: string }) {
     data.amount = requirePositiveAmount(data.amount, 'Payment amount');
+    data.paymentMode = expensePaymentMode(data.paymentMode);
     return prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Expense" WHERE id = ${expenseId} FOR UPDATE`;
       const expense = await tx.expense.findUnique({ where: { id: expenseId } });
@@ -1013,6 +1027,10 @@ export class FinanceService {
         flow: 'OUT',
         status: 'PAID',
         sourceAccount: data.accountId,
+        franchiseId: await AccountService.branchOnly(expense.franchiseId, tx),
+        chequeNumber: data.chequeNumber,
+        chequeDate: data.chequeDate,
+        bankName: data.bankName,
         method: data.paymentMode,
         sourceModule: 'EXPENSE',
         linkedDocType: 'EXPENSE_BILL',

@@ -216,6 +216,40 @@ async function resolveItemChannelPricing(
 // frontend's own auto-fill or a manually negotiated adjustment) is never
 // overwritten; calculateTotals' existing bounds ([0, gross]) still apply
 // to it either way.
+/** Inventory scope of the selling franchise: null for HQ. */
+async function sellerScope(franchiseId?: string | null, tx: any = prisma): Promise<string | null> {
+  return franchiseId ? FranchiseService.toInventoryScopeId(tx, franchiseId) : null;
+}
+
+/**
+ * A sale raised by converting another document owes the customer's ledger the
+ * same SALE entry a Sale Invoice typed by hand posts. Dealer balances are read
+ * from the orders themselves and have no ledger to post to.
+ */
+async function postConvertedSale(tx: any, order: { id: string; customerId: string | null; totalAmount: number; invoiceNum: string }) {
+  if (!order.customerId || !(order.totalAmount > 0)) return;
+  await tx.customerLedger.create({
+    data: {
+      customerId: order.customerId,
+      type: 'DEBIT',
+      amount: order.totalAmount,
+      paymentMode: 'CASH',
+      referenceType: 'SALE',
+      referenceId: order.id,
+      note: `Tax Invoice Created — Invoice #${order.invoiceNum}`,
+    },
+  });
+}
+
+/** Franchise an unscoped document is sold by, for a caller that did not name one: HQ. */
+async function hqFranchiseId(): Promise<string> {
+  const hq = await FranchiseService.getHqFranchiseOrNull();
+  // No arbitrary franchise may stand in for HQ: an unconfigured HQ must fail
+  // loudly, not attribute the sale to whichever franchise comes first.
+  if (!hq) throw new Error('No HQ franchise is configured (Franchise.isHQ). Set isHQ=true on exactly one franchise before converting to a Sale Invoice.');
+  return hq.id;
+}
+
 export async function applyAuthoritativePricing<T extends {
   productId?: string;
   productName?: string;
@@ -339,8 +373,9 @@ export class SalesService {
     toDate?: string;
     startDate?: string;
     endDate?: string;
+    scope?: Record<string, unknown>;
   }) {
-    const where: any = {};
+    const where: any = { ...filters.scope };
     if (filters.status && filters.status !== 'ALL') where.status = filters.status;
     if (filters.customerId) where.customerId = filters.customerId;
     if (filters.fromDate || filters.toDate || filters.startDate || filters.endDate) {
@@ -419,6 +454,8 @@ export class SalesService {
   }
 
   static async createQuotation(data: {
+    /** Selling franchise: whose lots and tax rate apply. Absent = HQ. */
+    sellerFranchiseId?: string;
     partyType?: 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
     partyId?: string;
     customerId?: string;
@@ -448,7 +485,7 @@ export class SalesService {
     // Quotation has no franchise scope of its own (it's an HQ-level
     // document — franchise scoping only enters at Delivery Challan), so
     // channel prices resolve against HQ-scoped InventoryItems.
-    const pricedItems = await applyAuthoritativePricing(prisma, data.items, null, partyType);
+    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), partyType);
     const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(pricedItems, discount);
     const roundOff = data.roundOffAmount || 0;
     // The `customer` relation/customerId only ever means a real Customer
@@ -507,6 +544,8 @@ export class SalesService {
   }
 
   static async updateQuotation(id: string, data: {
+    /** Selling franchise: whose lots and tax rate apply. Absent = HQ. */
+    sellerFranchiseId?: string;
     partyType?: 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
     partyId?: string;
     customerId?: string;
@@ -566,7 +605,7 @@ export class SalesService {
     return prisma.$transaction(async (tx) => {
       if (data.items) {
         const discountInput = data.discountAmount !== undefined ? data.discountAmount : 0;
-        const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(await LotPricingService.applyLotPricing(tx, data.items), discountInput);
+        const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(await LotPricingService.applyLotPricing(tx, data.items, { franchiseId: await sellerScope(data.sellerFranchiseId) }), discountInput);
         const roundOff = data.roundOffAmount || 0;
         const computedTotal = totalAmount + roundOff;
 
@@ -758,18 +797,7 @@ export class SalesService {
         }
         await LotPricingService.revalidateLotLines(tx, quotation.items);
 
-        let franchiseId = payload?.franchiseId;
-        if (!franchiseId) {
-          const hq = await FranchiseService.getHqFranchiseOrNull();
-          franchiseId = hq?.id || '';
-        }
-        if (!franchiseId) {
-          // No arbitrary franchise may stand in for HQ (see
-          // convertProformaToInvoice's stricter check) — an unconfigured
-          // HQ must fail loudly, not silently attribute the sale to
-          // whichever franchise happens to be first in the table.
-          throw new Error('No HQ franchise is configured (Franchise.isHQ). Set isHQ=true on exactly one franchise before converting an estimate to a Sale/Invoice.');
-        }
+        const franchiseId = payload?.franchiseId || await hqFranchiseId();
 
         const invoiceNum = await nextDocumentNumber(tx, 'INV', 'INV');
 
@@ -835,7 +863,8 @@ export class SalesService {
             franchiseId,
             orderType: 'DINE_IN',
             status: 'COMPLETED',
-            subTotal: quotation.subTotal,
+            // A Sale Invoice keeps its subtotal before discount.
+            subTotal: quotation.subTotal + quotation.discountAmount,
             taxAmount: quotation.taxAmount,
             discountAmount: quotation.discountAmount,
             totalAmount: quotation.totalAmount,
@@ -855,7 +884,8 @@ export class SalesService {
         const invoice = await tx.invoice.create({
           data: {
             orderId: order.id,
-            totalAmount: quotation.subTotal - quotation.discountAmount,
+            // subTotal is already net of the discount (calculateTotals).
+            totalAmount: quotation.subTotal,
             taxAmount: quotation.taxAmount,
             finalAmount: quotation.totalAmount,
             status: 'PENDING',
@@ -866,6 +896,7 @@ export class SalesService {
 
         // Issue the finished goods now (selected lots exactly; FIFO otherwise).
         await SalesService.issueInvoiceStock(tx, order.id, franchiseId, createdBy || 'system');
+        await postConvertedSale(tx, order);
 
         await tx.quotation.update({
           where: { id: quotationId },
@@ -998,18 +1029,7 @@ export class SalesService {
         }
         await LotPricingService.revalidateLotLines(tx, salesOrder.items);
 
-        let franchiseId = payload?.franchiseId;
-        if (!franchiseId) {
-          const hq = await FranchiseService.getHqFranchiseOrNull();
-          franchiseId = hq?.id || '';
-        }
-        if (!franchiseId) {
-          // No arbitrary franchise may stand in for HQ (see
-          // convertProformaToInvoice's stricter check) — an unconfigured
-          // HQ must fail loudly, not silently attribute the sale to
-          // whichever franchise happens to be first in the table.
-          throw new Error('No HQ franchise is configured (Franchise.isHQ). Set isHQ=true on exactly one franchise before converting a Sales Order to a Sale/Invoice.');
-        }
+        const franchiseId = payload?.franchiseId || await hqFranchiseId();
 
         const invoiceNum = await nextDocumentNumber(tx, 'INV', 'INV');
         const allProducts = await tx.product.findMany();
@@ -1060,7 +1080,7 @@ export class SalesService {
             franchiseId,
             orderType: 'DINE_IN',
             status: 'COMPLETED',
-            subTotal: salesOrder.subTotal,
+            subTotal: salesOrder.subTotal + salesOrder.discountAmount,
             taxAmount: salesOrder.taxAmount,
             discountAmount: salesOrder.discountAmount,
             totalAmount: salesOrder.totalAmount,
@@ -1083,7 +1103,7 @@ export class SalesService {
         const invoice = await tx.invoice.create({
           data: {
             orderId: order.id,
-            totalAmount: salesOrder.subTotal - salesOrder.discountAmount,
+            totalAmount: salesOrder.subTotal,
             taxAmount: salesOrder.taxAmount,
             finalAmount: salesOrder.totalAmount,
             status: 'PENDING',
@@ -1093,6 +1113,7 @@ export class SalesService {
 
         // Issue the finished goods now (selected lots exactly; FIFO otherwise).
         await SalesService.issueInvoiceStock(tx, order.id, franchiseId, createdBy || 'system');
+        await postConvertedSale(tx, order);
 
         await tx.salesOrder.update({
           where: { id: salesOrderId },
@@ -1195,7 +1216,7 @@ export class SalesService {
   }
 
   // Proforma Invoice -> Tax Invoice (Order + Invoice).
-  static async convertProformaToInvoice(proformaInvoiceId: string, createdBy: string) {
+  static async convertProformaToInvoice(proformaInvoiceId: string, createdBy: string, sellerFranchiseId?: string) {
     const proforma = await prisma.proformaInvoice.findUnique({ where: { id: proformaInvoiceId }, include: { items: true } });
     if (!proforma) throw new Error('Proforma Invoice not found.');
     if (proforma.convertedInvoiceId) {
@@ -1204,6 +1225,9 @@ export class SalesService {
     }
     if (proforma.status === 'CANCELLED') {
       throw new Error('Cannot convert a cancelled Proforma Invoice.');
+    }
+    if (proforma.status === 'CONVERTED') {
+      throw new Error('This Proforma Invoice has already been converted to a Sales Order. Create the invoice from that Sales Order.');
     }
 
     const missingProduct = proforma.items.find(i => !i.productId);
@@ -1219,12 +1243,7 @@ export class SalesService {
       ? await prisma.salesOrder.findUnique({ where: { id: proforma.sourceSalesOrderId } })
       : null;
 
-    // "First active franchise" is not a valid definition of HQ — the Tax
-    // Invoice this creates must be owned by the real HQ franchise, not an
-    // arbitrary branch that happened to be created first.
-    const hq = await FranchiseService.getHqFranchiseOrNull();
-    if (!hq) throw new Error('No HQ franchise is configured (Franchise.isHQ). Set isHQ=true on exactly one franchise before converting to a Tax Invoice.');
-    const franchiseId = hq.id;
+    const franchiseId = sellerFranchiseId || await hqFranchiseId();
 
     try {
       return await prisma.$transaction(async (tx) => {
@@ -1284,12 +1303,12 @@ export class SalesService {
           partyId: proforma.partyId,
           customerId: proforma.customerId,
           customerName: proforma.customerName,
-          franchiseId: franchiseId!,
+          franchiseId,
           stateOfSupply: proforma.stateOfSupply || undefined,
           orderType: 'TAX_INVOICE',
           status: 'PENDING',
           paymentStatus: 'UNPAID',
-          subTotal: proforma.subTotal,
+          subTotal: proforma.subTotal + proforma.discountAmount,
           taxAmount: proforma.taxAmount,
           discountAmount: proforma.discountAmount,
           totalAmount: proforma.totalAmount,
@@ -1327,6 +1346,7 @@ export class SalesService {
           notes: proforma.notes,
         },
       });
+      await postConvertedSale(tx, newOrder);
 
       await tx.proformaInvoice.update({
         where: { id: proformaInvoiceId },
@@ -1388,6 +1408,7 @@ export class SalesService {
           discountAmount: proforma.discountAmount,
           totalAmount: proforma.totalAmount,
           notes: proforma.notes,
+          createdBy,
           proformaInvoiceId: proforma.id,
           items: {
             create: proforma.items.map(it => ({
@@ -1418,6 +1439,8 @@ export class SalesService {
   }
 
   static async createProformaInvoice(data: {
+    /** Selling franchise: whose lots and tax rate apply. Absent = HQ. */
+    sellerFranchiseId?: string;
     partyType?: 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
     partyId?: string;
     customerId?: string;
@@ -1438,7 +1461,7 @@ export class SalesService {
     const partyType = data.partyType || 'CUSTOMER';
     // ProformaInvoice, like Quotation, has no franchise scope of its own —
     // resolve against HQ-scoped InventoryItems.
-    const pricedItems = await applyAuthoritativePricing(prisma, data.items, null, partyType);
+    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), partyType);
     const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(pricedItems, discount);
     const roundOff = resolveDocumentRoundOff(data.roundOffAmount, totalAmount);
     const customerId = partyType === 'CUSTOMER' ? data.customerId : undefined;
@@ -1488,6 +1511,8 @@ export class SalesService {
   }
 
   static async updateProformaInvoice(id: string, data: {
+    /** Selling franchise: whose lots and tax rate apply. Absent = HQ. */
+    sellerFranchiseId?: string;
     partyType?: 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
     partyId?: string;
     customerId?: string;
@@ -1513,7 +1538,7 @@ export class SalesService {
     }
 
     const discount = data.discountAmount || 0;
-    const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(await LotPricingService.applyLotPricing(prisma, data.items), discount);
+    const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(await LotPricingService.applyLotPricing(prisma, data.items, { franchiseId: await sellerScope(data.sellerFranchiseId) }), discount);
     const roundOff = resolveDocumentRoundOff(data.roundOffAmount, totalAmount);
     const partyType = data.partyType || existing.partyType || 'CUSTOMER';
     const customerId = partyType === 'CUSTOMER' ? (data.customerId || existing.customerId) : undefined;
@@ -1604,8 +1629,9 @@ export class SalesService {
     toDate?: string;
     startDate?: string;
     endDate?: string;
+    scope?: Record<string, unknown>;
   }) {
-    const where: any = {};
+    const where: any = { ...filters.scope };
     if (filters.status && filters.status !== 'ALL') where.status = filters.status;
     if (filters.customerId) where.customerId = filters.customerId;
     if (filters.fromDate || filters.toDate || filters.startDate || filters.endDate) {
@@ -1683,8 +1709,8 @@ export class SalesService {
 
   // ─── Sales Orders ────────────────────────────────────────────────────────────
 
-  static async getSalesOrders(filters: { status?: string; customerId?: string; search?: string; startDate?: string; endDate?: string; datePreset?: string; dateFrom?: string; dateTo?: string }) {
-    const where: any = {};
+  static async getSalesOrders(filters: { status?: string; customerId?: string; search?: string; startDate?: string; endDate?: string; datePreset?: string; dateFrom?: string; dateTo?: string; scope?: Record<string, unknown> }) {
+    const where: any = { ...filters.scope };
     if (filters.status && filters.status !== 'ALL') {
       if (filters.status === 'OPEN') {
         where.status = { in: ['PENDING', 'CONFIRMED', 'PROCESSING', 'SHIPPED'] };
@@ -1812,6 +1838,8 @@ export class SalesService {
   }
 
   static async createSalesOrder(data: {
+    /** Selling franchise: whose lots and tax rate apply. Absent = HQ. */
+    sellerFranchiseId?: string;
     partyType?: 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
     partyId?: string;
     customerId?: string;
@@ -1850,8 +1878,8 @@ export class SalesService {
     } else if (partyType === 'FRANCHISE' && partyId) {
       if (!(await prisma.franchise.count({ where: { id: partyId } }))) throw new Error('Selected franchise not found.');
     }
-    const pricedItems = await applyAuthoritativePricing(prisma, data.items, null, partyType, true, { checkStock: true });
-    const { computed, subTotal, taxAmount, totalAmount } = calculateTotals(pricedItems, discount);
+    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), partyType, true, { checkStock: true });
+    const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(pricedItems, discount);
     // Estimated cost/profit frozen with the order (server-calculated, never
     // from the client; an estimate until stock is issued on fulfilment).
     const estimate = await SalesProfitabilityService.salesOrderEstimateFields(computed);
@@ -1869,8 +1897,9 @@ export class SalesService {
         stateOfSupply: data.stateOfSupply || undefined,
         subTotal,
         taxAmount,
-        discountAmount: Math.max(0, Math.min(discount, totalAmount)),
-        totalAmount: Math.max(0, totalAmount - Math.max(0, Math.min(discount, totalAmount))),
+        // calculateTotals has already taken the discount off, once.
+        discountAmount: totalDiscount,
+        totalAmount,
         orderDate: data.orderDate ? new Date(data.orderDate) : new Date(),
         dueDate: data.dueDate ? new Date(data.dueDate) : undefined,
         deliveryDate: data.deliveryDate ? new Date(data.deliveryDate) : undefined,
@@ -2005,7 +2034,7 @@ export class SalesService {
 
       if (items) {
         const discount = data.discountAmount || 0;
-        const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(await LotPricingService.applyLotPricing(tx, items as any[], { checkStock: true }), discount);
+        const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(await LotPricingService.applyLotPricing(tx, items as any[], { checkStock: true, franchiseId: await sellerScope((data as any).sellerFranchiseId) }), discount);
 
         updateData.subTotal = subTotal;
         updateData.taxAmount = taxAmount;

@@ -4,7 +4,7 @@ import { DeliveryService } from './delivery.service';
 export class DeliveryController {
   static async getActive(req: Request, res: Response) {
     try {
-      const deliveries = await DeliveryService.getActiveDeliveries();
+      const deliveries = await DeliveryService.getActiveDeliveries(req.query.franchiseId as string | undefined);
       res.json(deliveries);
     } catch (error: any) {
       res.status(500).json({ error: error.message });

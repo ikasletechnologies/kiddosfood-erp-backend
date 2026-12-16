@@ -23,8 +23,9 @@ async function generateEmployeeCode() {
 export class EmployeeService {
   // ─── Employees ───────────────────────────────────────────────────────────────
 
-  static async getAll(filters: { department?: string; search?: string }) {
+  static async getAll(filters: { department?: string; search?: string; franchiseId?: string }) {
     const where: any = {};
+    if (filters.franchiseId) where.user = { franchiseId: filters.franchiseId };
     if (filters.department) where.department = filters.department;
     if (filters.search) {
       where.OR = [
@@ -74,6 +75,7 @@ export class EmployeeService {
             phone: data.mobile,
             passwordHash,
             role: 'FRANCHISE_ADMIN',
+            franchiseId: data.franchiseId || null,
             is_active: false
           }
         });
@@ -184,6 +186,7 @@ export class EmployeeService {
     delete updateData.id;
     delete updateData.userId;
     delete updateData.user;
+    delete updateData.franchiseId;
     delete updateData.dob; // replaced by dateOfBirth
 
     return prisma.employee.update({
@@ -209,8 +212,9 @@ export class EmployeeService {
 
   // ─── Leaves ──────────────────────────────────────────────────────────────────
 
-  static async getLeaves(filters: { employeeId?: string; status?: string; leaveTypeId?: string }) {
+  static async getLeaves(filters: { employeeId?: string; status?: string; leaveTypeId?: string; franchiseId?: string }) {
     const where: any = {};
+    if (filters.franchiseId) where.employee = { user: { franchiseId: filters.franchiseId } };
     if (filters.employeeId) where.employeeId = filters.employeeId;
     if (filters.status) where.status = filters.status;
     if (filters.leaveTypeId) where.leaveTypeId = filters.leaveTypeId;
@@ -320,8 +324,8 @@ export class EmployeeService {
 
   // ─── Shifts ──────────────────────────────────────────────────────────────────
 
-  static async getShifts() {
-    return prisma.shift.findMany({ include: { employees: { include: { employee: { include: { user: { select: { fullName: true } } } } } } } });
+  static async getShifts(franchiseId?: string) {
+    return prisma.shift.findMany({ include: { employees: { ...(franchiseId ? { where: { employee: { user: { franchiseId } } } } : {}), include: { employee: { include: { user: { select: { fullName: true } } } } } } } });
   }
 
   static async createShift(data: { name: string; startTime: string; endTime: string }) {
@@ -385,9 +389,10 @@ export class EmployeeService {
     });
   }
 
-  static async getAttendance(filters: { employeeId?: string; startDate?: string; endDate?: string }) {
+  static async getAttendance(filters: { employeeId?: string; startDate?: string; endDate?: string; franchiseId?: string }) {
     return prisma.attendanceLog.findMany({
       where: {
+        ...(filters.franchiseId ? { employee: { user: { franchiseId: filters.franchiseId } } } : {}),
         ...(filters.employeeId ? { employeeId: filters.employeeId } : {}),
         ...(filters.startDate || filters.endDate ? {
           date: {

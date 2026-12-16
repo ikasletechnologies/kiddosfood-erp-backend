@@ -181,8 +181,9 @@ export class PayrollService {
 
   // ─── Payslips ────────────────────────────────────────────────────────────────
 
-  static async getPayslips(filters: { employeeId?: string; month?: number; year?: number; payrollId?: string }) {
+  static async getPayslips(filters: { employeeId?: string; month?: number; year?: number; payrollId?: string; franchiseId?: string }) {
     const where: any = {};
+    if (filters.franchiseId) where.employee = { user: { franchiseId: filters.franchiseId } };
     if (filters.employeeId) where.employeeId = filters.employeeId;
     if (filters.month) where.month = filters.month;
     if (filters.year) where.year = filters.year;
@@ -213,10 +214,12 @@ export class PayrollService {
     });
   }
 
-  static async markPayslipPaid(id: string, accountId: string, paidBy?: string) {
+  static async markPayslipPaid(id: string, accountId: string, paidBy?: string, franchiseId?: string | null) {
     if (!accountId) throw new Error('Source Account ID is required for payroll payments.');
 
     return prisma.$transaction(async (tx) => {
+      // One payment per payslip, however many times Pay is clicked.
+      await tx.$queryRaw`SELECT id FROM "Payslip" WHERE id = ${id} FOR UPDATE`;
       const payslip = await tx.payslip.findUnique({ 
         where: { id },
         include: { employee: { include: { user: true } } }
@@ -231,6 +234,7 @@ export class PayrollService {
         flow: 'OUT',
         status: 'PAID',
         sourceAccount: accountId,
+        franchiseId,
         method: 'BANK_TRANSFER', // Default for salary
         sourceModule: 'PAYROLL',
         linkedDocType: 'PAYSLIP',

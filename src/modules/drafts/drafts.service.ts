@@ -143,7 +143,8 @@ export class DraftsService {
 
   static async saveDraft(userId: string, draft: { id?: string; type: string; data: any }) {
     if (draft.id) {
-      const existing = await prisma.draft.findUnique({ where: { id: draft.id } });
+      // Another login's draft is never overwritten; the text is kept as a new one.
+      const existing = await prisma.draft.findFirst({ where: { id: draft.id, userId } });
       if (existing) {
         return prisma.draft.update({
           where: { id: draft.id },

@@ -107,7 +107,8 @@ export class PayrollController {
         employeeId: req.query.employeeId as string,
         month: req.query.month ? Number(req.query.month) : undefined,
         year: req.query.year ? Number(req.query.year) : undefined,
-        payrollId: req.query.payrollId as string
+        payrollId: req.query.payrollId as string,
+        franchiseId: req.query.franchiseId as string | undefined
       });
       res.json(payslips);
     } catch (error: any) {
@@ -132,7 +133,8 @@ export class PayrollController {
       const payslip = await PayrollService.markPayslipPaid(
         req.params.id, 
         accountId,
-        user?.fullName || user?.email || 'System'
+        user?.fullName || user?.email || 'System',
+        user?.role === 'SUPER_ADMIN' ? null : user?.franchiseId
       );
       res.json(payslip);
     } catch (error: any) {
