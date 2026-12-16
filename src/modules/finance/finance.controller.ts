@@ -318,7 +318,7 @@ export class FinanceController {
       const user = (req as any).user;
       const invoice = await FinanceService.getInvoiceById(req.params.id);
       if (!invoice) return res.status(404).json({ error: 'Invoice not found' });
-      if (user && user.role !== 'SUPER_ADMIN' && invoice.order?.franchiseId && user.franchiseId && invoice.order.franchiseId !== user.franchiseId) {
+      if (user?.role !== 'SUPER_ADMIN' && (!user?.franchiseId || invoice.order?.franchiseId !== user.franchiseId)) {
         return res.status(403).json({ error: 'Forbidden: Access denied to this invoice' });
       }
       res.json(invoice);
@@ -336,12 +336,13 @@ export class FinanceController {
         ...req.body,
         deferFulfillment: req.originalUrl.startsWith('/api/sales/invoices') && !req.body.sourceDeliveryChallanId && !req.body.sourceFranchiseOrderId,
         franchiseId,
+        actor: user,
         createdBy: user?.fullName || user?.email || 'System'
       });
       res.status(201).json(invoice);
     } catch (error: any) {
       const isBusinessError = error instanceof LotPricingError || /Confirm unallocated|Selected lot|Lot quantities|Select a SKU|Invalid lot|Invoice items require|Insufficient stock|Cannot price|Selected customer|branch\/franchise must be selected|already been converted|does not belong to|Invalid batch|^Batch "|^Lot /i.test(error.message);
-      res.status(isBusinessError ? 400 : 500).json({ error: error.message });
+      res.status(error.statusCode || (isBusinessError ? 400 : 500)).json({ error: error.message });
     }
   }
 

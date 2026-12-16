@@ -1,5 +1,6 @@
 import prisma from '../../lib/prisma';
 import { isInterState as computeIsInterState, resolveSellerState } from '../../utils/gst-tax.util';
+import { ActingUser, assertCanActOnFranchise } from '../../utils/ownership.util';
 
 interface GSTBreakdown {
   subtotal: number;
@@ -33,7 +34,7 @@ export function calculateGST(subtotal: number, gstRate: number, isInterState = f
 
 // Generate a GST-compliant invoice for a FranchiseOrder
 export class GSTInvoiceService {
-  static async generateFranchiseInvoice(franchiseOrderId: string, isInterState = false) {
+  static async generateFranchiseInvoice(franchiseOrderId: string, isInterState: boolean, user: ActingUser) {
     const order = await prisma.franchiseOrder.findUnique({
       where: { id: franchiseOrderId },
       include: {
@@ -43,6 +44,8 @@ export class GSTInvoiceService {
     });
 
     if (!order) throw new Error('Franchise order not found');
+    // Same rule as the order itself: a franchise sees only its own orders.
+    await assertCanActOnFranchise(user, order.franchiseId, 'franchise order');
     if (order.status === 'CANCELLED') throw new Error('Cannot generate invoice for a cancelled franchise order');
 
     // HQ is the seller on every franchise-order invoice; the destination

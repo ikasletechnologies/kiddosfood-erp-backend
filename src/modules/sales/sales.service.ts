@@ -1961,7 +1961,8 @@ export class SalesService {
       'courierName',
       'notes',
       'createdBy',
-      'paymentStatus',
+      // paymentStatus is deliberately absent: it only ever changes through a
+      // recorded payment (recordPayment / cancelPayment), never by an edit.
     ];
 
     const cleanSafeData: any = {};
@@ -1990,7 +1991,7 @@ export class SalesService {
         throw new SalesWorkflowError(`A ${current.status} Sales Order cannot be modified.`);
       }
       if (updateData.status) {
-        const otherChanges = items || Object.keys(cleanSafeData).some(k => k !== 'status' && k !== 'paymentStatus');
+        const otherChanges = items || Object.keys(cleanSafeData).some(k => k !== 'status');
         if (updateData.status === current.status) {
           // A pure status request to the status it already has is a repeat
           // of a completed transition (e.g. confirming twice) — reject it.
@@ -4109,9 +4110,14 @@ export class SalesService {
     return dc.customerId ? 'CUSTOMER' : dc.dealerId ? 'DEALER' : dc.franchiseId ? 'FRANCHISE' : 'UNKNOWN';
   }
 
-  static async getTransitStock() {
+  /** Challans a branch sent or is receiving. */
+  private static branchChallans(franchiseId?: string) {
+    return franchiseId ? { OR: [{ sourceFranchiseId: franchiseId }, { franchiseId }] } : {};
+  }
+
+  static async getTransitStock(franchiseId?: string) {
     const challans = await prisma.deliveryChallan.findMany({
-      where: { status: { in: ['IN_TRANSIT', 'OPEN'] } },
+      where: { status: { in: ['IN_TRANSIT', 'OPEN'] }, ...this.branchChallans(franchiseId) },
       include: { customer: true, dealer: true, items: true },
       orderBy: { challanDate: 'desc' }
     });
@@ -4166,9 +4172,12 @@ export class SalesService {
   // record kept in sync by hand. "Dispatch ID" reuses the same DC-YYYY-N
   // sequence value under a DSP- prefix rather than minting a second
   // sequence for what is definitionally the same one-to-one shipment.
-  static async getDispatchTracking(filters: { status?: string } = {}) {
+  static async getDispatchTracking(filters: { status?: string; franchiseId?: string } = {}) {
     const challans = await prisma.deliveryChallan.findMany({
-      where: filters.status ? { status: filters.status === 'OPEN' ? 'IN_TRANSIT' : filters.status } : undefined,
+      where: {
+        ...(filters.status ? { status: filters.status === 'OPEN' ? 'IN_TRANSIT' : filters.status } : {}),
+        ...this.branchChallans(filters.franchiseId),
+      },
       include: { customer: true, dealer: true, items: true },
       orderBy: { challanDate: 'desc' }
     });
@@ -4230,9 +4239,12 @@ export class SalesService {
   // spec: original dispatched quantity is never edited; each return is its
   // own row, and cumulative returns can never exceed what was dispatched.
 
-  static async getDeliveryChallanReturns(filters: { challanId?: string } = {}) {
+  static async getDeliveryChallanReturns(filters: { challanId?: string; franchiseId?: string } = {}) {
     return prisma.deliveryChallanReturn.findMany({
-      where: filters.challanId ? { challanId: filters.challanId } : undefined,
+      where: {
+        ...(filters.challanId ? { challanId: filters.challanId } : {}),
+        ...(filters.franchiseId ? { challan: this.branchChallans(filters.franchiseId) } : {}),
+      },
       include: { items: true, challan: true },
       orderBy: { createdAt: 'desc' }
     });

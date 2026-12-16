@@ -22,7 +22,7 @@ export class FranchiseOrderController {
         }
       }
 
-      const order = await FranchiseOrderService.createOrder({ ...req.body, franchiseId });
+      const order = await FranchiseOrderService.createOrder({ ...req.body, franchiseId, userId: user.userId });
       res.status(201).json(order);
     } catch (e: any) {
       res.status(400).json({ error: e.message });

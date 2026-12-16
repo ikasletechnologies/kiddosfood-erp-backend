@@ -8,6 +8,7 @@ import { authenticate, authorizeRole } from './middleware/rbac.middleware';
 import { validate } from './middleware/validate.middleware';
 import { loginSchema, registerSchema } from './modules/auth/auth.validation';
 import { errorHandler } from './middleware/error.middleware';
+import { requestLog } from './middleware/request-log.middleware';
 import { DeliveryController } from './modules/delivery/delivery.controller';
 import { FinanceController } from './modules/finance/finance.controller';
 import { AnalyticsController } from './modules/analytics/analytics.controller';
@@ -77,75 +78,7 @@ app.use('/api/franchise', express.json({limit:Math.max(8*1024*1024,documentJsonL
 app.use('/api/recipe-imports', express.json({ limit: '15mb' }));
 app.use(express.json());
 
-// Advanced API Flow Logger
-const REDACTED_KEYS = ['password', 'dashboardPassword', 'accessToken', 'refreshToken', 'token', 'aadhaarNumber', 'dataBase64'];
-// Recursive so nested secrets (e.g. adminUser.password on franchise create)
-// are masked too. Only plain objects/arrays are walked, so Dates, Decimals
-// etc. still serialise normally.
-function redact(obj: any, depth = 0): any {
-  if (!obj || typeof obj !== 'object' || depth > 5) return obj;
-  if (Array.isArray(obj)) return obj.map((v) => redact(v, depth + 1));
-  const proto = Object.getPrototypeOf(obj);
-  if (proto !== Object.prototype && proto !== null) return obj;
-  const copy: any = { ...obj };
-  for (const key of Object.keys(copy)) {
-    copy[key] = REDACTED_KEYS.includes(key) ? '********' : redact(copy[key], depth + 1);
-  }
-  return copy;
-}
-// Response bodies get logged truncated — full payloads (e.g. big list
-// endpoints) would flood the console and make the log unreadable.
-const MAX_LOGGED_BODY_CHARS = 2000;
-function formatBody(body: any) {
-  let str: string;
-  try {
-    str = JSON.stringify(redact(body));
-  } catch {
-    return '[unserializable]';
-  }
-  if (!str) return str;
-  return str.length > MAX_LOGGED_BODY_CHARS
-    ? `${str.slice(0, MAX_LOGGED_BODY_CHARS)}… (${str.length} chars total)`
-    : str;
-}
-
-app.use((req, res, next) => {
-  const start = Date.now();
-  const requestId = Math.random().toString(36).substring(7);
-
-  // Format based on method
-  const methodColors: any = {
-    GET: '🟢',
-    POST: '🔵',
-    PUT: '🟡',
-    DELETE: '🔴'
-  };
-  const icon = methodColors[req.method] || '⚪';
-
-  console.log(`\n🚀 [${icon} ${req.method}] ${req.url} (ID: ${requestId})`);
-  if (req.query && Object.keys(req.query).length > 0) console.log(`   🔸 Query:`, req.query);
-  // Chat message text and history are never written to the server log.
-  const isChat = req.url.startsWith('/api/chat') || /^\/api\/franchise\/[^/]+\/documents(?:[/?]|$)/.test(req.url);
-  if (!isChat && req.method !== 'GET' && req.body && Object.keys(req.body).length > 0) {
-    console.log(`   🔸 Body:`, redact(req.body));
-  }
-
-  // Capture whatever gets sent out, whichever of these the route handler calls.
-  let responseBody: any;
-  const originalJson = res.json.bind(res);
-  const originalSend = res.send.bind(res);
-  res.json = (body: any) => { responseBody = body; return originalJson(body); };
-  res.send = (body: any) => { if (responseBody === undefined) responseBody = body; return originalSend(body); };
-
-  res.on('finish', () => {
-    const duration = Date.now() - start;
-    const statusIcon = res.statusCode >= 400 ? '❌' : '✅';
-    console.log(`${statusIcon} [RESPONSE] ${res.statusCode} - ${duration}ms (ID: ${requestId})`);
-    if (responseBody !== undefined && !isChat) console.log(`   🔹 Response:`, formatBody(responseBody));
-  });
-
-  next();
-});
+app.use(requestLog);
 
 // Root Route
 app.get('/', (_req: Request, res: Response) => {
@@ -859,9 +792,9 @@ app.post('/api/franchise-orders/:id/payment', authenticate, authorizeRole(['SUPE
 app.get('/api/franchise-orders/:id/invoice', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res) => {
   try {
     const isInterState = req.query.interState === 'true';
-    const invoice = await GSTInvoiceService.generateFranchiseInvoice(req.params.id, isInterState);
+    const invoice = await GSTInvoiceService.generateFranchiseInvoice(req.params.id, isInterState, (req as any).user);
     res.json(invoice);
-  } catch (e: any) { res.status(400).json({ error: e.message }); }
+  } catch (e: any) { res.status(e.statusCode || 400).json({ error: e.message }); }
 });
 
 // ─── Vendor Ledger Balance ─────────────────────────────────────────────────────

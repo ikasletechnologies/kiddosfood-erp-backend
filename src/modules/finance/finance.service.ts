@@ -174,7 +174,7 @@ import { POSService } from '../pos/pos.service';
 import { FranchiseService } from '../franchise/franchise.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { LotPricingService } from '../sales/lot-pricing.service';
-import { ItemCategory, PaymentMode, LedgerType, FranchiseLedgerRefType } from '@prisma/client';
+import { FranchiseOrder, ItemCategory, PaymentMode, LedgerType, FranchiseLedgerRefType } from '@prisma/client';
 import { PaymentValidationError } from '../../utils/errors';
 import { splitGstAmount, computeGstUtilization, resolveSellerStatesFor } from '../../utils/gst-tax.util';
 import { isLotExpired } from '../inventory/lot-eligibility';
@@ -182,6 +182,7 @@ import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
+import { documentIdForSubmission } from '../../utils/submission-key.util';
 
 
 // Shared Category Resolver
@@ -2674,7 +2675,31 @@ export class FinanceService {
     notes?: string;
     createdBy?: string;
     invoiceNumber?: string;
+    /** One key per Save; repeating it returns the invoice already created. */
+    idempotencyKey?: string;
+    /** The signed-in user; trusted internal callers may leave it out. */
+    actor?: ActingUser;
   }) {
+    const submissionId = documentIdForSubmission('SALE_INVOICE', data.actor?.userId, data.idempotencyKey);
+    const findSubmitted = async () => {
+      const saved = submissionId ? await prisma.order.findUnique({ where: { id: submissionId }, include: { invoice: true } }) : null;
+      if (!saved?.invoice) return null;
+      const { invoice, ...order } = saved;
+      return { ...invoice, fulfilmentStatus: order.inventory_deducted ? 'FULFILLED' : 'PENDING', order };
+    };
+    const submitted = await findSubmitted();
+    if (submitted) return submitted;
+    try {
+      return await this.postInvoice(data, submissionId);
+    } catch (error) {
+      // A parallel copy of this same Save may have won; return its invoice.
+      const winner = await findSubmitted();
+      if (winner) return winner;
+      throw error;
+    }
+  }
+
+  private static async postInvoice(data: Parameters<typeof FinanceService.createInvoice>[0], submissionId?: string) {
     // Order.franchiseId is a required FK — without this check, a caller with
     // no franchise context (e.g. SUPER_ADMIN with no branch selected) hit a
     // raw Prisma "Argument `franchise` is missing" error instead of a clear,
@@ -2687,14 +2712,40 @@ export class FinanceService {
       const deferred = data.deferFulfillment === true && !data.sourceDeliveryChallanId;
       if (deferred && (!Array.isArray(data.items) || !data.items.length || data.items.some(item => !Number.isFinite(Number(item.qty ?? item.quantity)) || Number(item.qty ?? item.quantity) <= 0))) throw new Error('Invoice items require positive, finite quantities.');
 
+      // Only HQ sells to franchises: a branch user naming a franchise party or
+      // order would otherwise post an invoice against HQ's stock.
+      const branchActor = data.actor && !isSuperAdmin(data.actor) ? data.actor : null;
+      if (branchActor && (data.partyType === 'FRANCHISE' || data.sourceFranchiseOrderId)) {
+        throw new AppError('Only HQ can create invoices for franchises.', 403);
+      }
+
+      // Source documents are locked and checked before anything is posted, so
+      // two conversions of one source run one after the other and the second
+      // sees the first one's result.
+      let sourceFranchiseOrder: FranchiseOrder | null = null;
+      if (data.sourceFranchiseOrderId) {
+        await tx.$queryRaw`SELECT id FROM "FranchiseOrder" WHERE id = ${data.sourceFranchiseOrderId} FOR UPDATE`;
+        sourceFranchiseOrder = await tx.franchiseOrder.findUnique({ where: { id: data.sourceFranchiseOrderId } });
+        if (!sourceFranchiseOrder) throw new AppError('Source franchise order not found.', 404);
+        if (sourceFranchiseOrder.status === 'CANCELLED') throw new AppError('A cancelled franchise order cannot be invoiced.', 409);
+        if (data.partyId && data.partyId !== sourceFranchiseOrder.franchiseId) throw new AppError('The invoice party does not match the franchise on this order.', 400);
+        const invoiced = await tx.order.findFirst({
+          where: { sourceQuotationId: sourceFranchiseOrder.id, status: { not: 'CANCELLED' }, invoice: { status: { not: 'CANCELLED' } } },
+          select: { invoiceNum: true }
+        });
+        if (invoiced) throw new AppError(`Franchise order ${sourceFranchiseOrder.orderNumber} already has invoice ${invoiced.invoiceNum}. Cancel that invoice before creating another.`, 409);
+      }
+
       let sourceChallan: any = null;
       if (data.sourceDeliveryChallanId) {
+        await tx.$queryRaw`SELECT id FROM "DeliveryChallan" WHERE id = ${data.sourceDeliveryChallanId} FOR UPDATE`;
         sourceChallan = await tx.deliveryChallan.findUnique({
           where: { id: data.sourceDeliveryChallanId }
         });
         if (!sourceChallan) {
           throw new Error('Source delivery challan not found.');
         }
+        if (branchActor) await assertCanActOnFranchise(branchActor, sourceChallan.sourceFranchiseId, 'delivery challan', tx);
         if (sourceChallan.sourceInvoiceId) throw new Error('This challan already fulfils an invoice. Open its source invoice instead.');
         if (sourceChallan.status === 'CONVERTED') {
           throw new Error('This delivery challan has already been converted to a sale.');
@@ -3090,6 +3141,7 @@ export class FinanceService {
 
       const order = await tx.order.create({
         data: {
+          ...(submissionId ? { id: submissionId } : {}),
           invoiceNum,
           sourceQuotationId: data.sourceFranchiseOrderId || (data as any).sourceQuotationId || null,
           partyType: (data.partyType || 'CUSTOMER') as any,
@@ -3139,60 +3191,56 @@ export class FinanceService {
       }
 
       // If created from a Franchise Order, update the related FranchiseOrder with the final approved amount
-      if (data.sourceFranchiseOrderId) {
-        const fOrder = await tx.franchiseOrder.findUnique({
+      if (sourceFranchiseOrder) {
+        const fOrder = sourceFranchiseOrder;
+        const oldTotal = fOrder.totalAmount;
+        const newTotal = finalAmount;
+        const difference = newTotal - oldTotal;
+
+        const statusToSet = fOrder.status === 'PENDING' ? 'APPROVED' : fOrder.status;
+
+        await tx.franchiseOrder.update({
           where: { id: data.sourceFranchiseOrderId },
+          data: {
+            status: statusToSet,
+            subtotal: subTotal - totalDiscount,
+            taxAmount: totalTax,
+            deliveryCharges: deliveryCharge,
+            totalAmount: newTotal,
+          }
         });
 
-        if (fOrder) {
-          const oldTotal = fOrder.totalAmount;
-          const newTotal = finalAmount;
-          const difference = newTotal - oldTotal;
+        if (Math.abs(difference) > 0.001) {
+          await tx.$queryRaw`SELECT id FROM "Franchise" WHERE id = ${fOrder.franchiseId} FOR NO KEY UPDATE`;
+          const currentFranchise = await tx.franchise.findUnique({ where: { id: fOrder.franchiseId } });
+          const newOutstanding = (currentFranchise?.outstandingAmount || 0) + difference;
 
-          const statusToSet = fOrder.status === 'PENDING' ? 'APPROVED' : fOrder.status;
-
-          await tx.franchiseOrder.update({
-            where: { id: data.sourceFranchiseOrderId },
+          await tx.franchiseLedger.create({
             data: {
-              status: statusToSet,
-              subtotal: subTotal - totalDiscount,
-              taxAmount: totalTax,
-              deliveryCharges: deliveryCharge,
-              totalAmount: newTotal,
+              franchiseId: fOrder.franchiseId,
+              type: difference > 0 ? LedgerType.DEBIT : LedgerType.CREDIT,
+              amount: Math.abs(difference),
+              balanceAfter: newOutstanding,
+              referenceType: FranchiseLedgerRefType.ORDER,
+              referenceId: fOrder.orderNumber,
+              note: `Invoice ${invoiceNum} adjustment (Delivery: ₹${deliveryCharge}, Tax: ₹${totalTax.toFixed(2)})`,
             }
           });
 
-          if (Math.abs(difference) > 0.001) {
-            const currentFranchise = await tx.franchise.findUnique({ where: { id: fOrder.franchiseId } });
-            const newOutstanding = (currentFranchise?.outstandingAmount || 0) + difference;
+          await tx.franchise.update({
+            where: { id: fOrder.franchiseId },
+            data: { outstandingAmount: newOutstanding }
+          });
+        }
 
-            await tx.franchiseLedger.create({
-              data: {
-                franchiseId: fOrder.franchiseId,
-                type: difference > 0 ? LedgerType.DEBIT : LedgerType.CREDIT,
-                amount: Math.abs(difference),
-                balanceAfter: newOutstanding,
-                referenceType: FranchiseLedgerRefType.ORDER,
-                referenceId: fOrder.orderNumber,
-                note: `Invoice ${invoiceNum} adjustment (Delivery: ₹${deliveryCharge}, Tax: ₹${totalTax.toFixed(2)})`,
-              }
-            });
-
-            await tx.franchise.update({
-              where: { id: fOrder.franchiseId },
-              data: { outstandingAmount: newOutstanding }
-            });
-          }
-
-          try {
-            SocketService.io.emit('franchise-order-updated', {
-              id: fOrder.id,
-              status: 'APPROVED',
-              totalAmount: newTotal,
-            });
-          } catch (err) {
-            console.error('[Socket] Failed to emit franchise-order-updated', err);
-          }
+        try {
+          SocketService.io.emit('franchise-order-updated', {
+            id: fOrder.id,
+            status: 'APPROVED',
+            totalAmount: newTotal,
+          });
+        } catch (err) {
+          console.error('[Socket] Failed to emit franchise-order-updated', err);
         }
       }
 

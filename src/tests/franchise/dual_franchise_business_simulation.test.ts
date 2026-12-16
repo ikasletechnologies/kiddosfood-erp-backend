@@ -122,7 +122,7 @@ async function runDualFranchiseBusinessSimulation() {
     await FranchiseOrderService.updateStatus(orderA.id, 'DELIVERED' as any, undefined, INTERNAL_HQ_ACTOR);
 
     // Auto-generate intercompany GST invoice for Franchise A
-    const invoiceA = await GSTInvoiceService.generateFranchiseInvoice(orderA.id, false);
+    const invoiceA = await GSTInvoiceService.generateFranchiseInvoice(orderA.id, false, { role: 'SUPER_ADMIN' });
     console.log(`   - Franchise A GST Invoice Generated: Total ₹${invoiceA.grandTotal.toFixed(2)} (Taxable: ₹${invoiceA.subtotal.toFixed(2)})`);
 
     const itemA = await prisma.inventoryItem.findFirst({
@@ -152,7 +152,7 @@ async function runDualFranchiseBusinessSimulation() {
     await FranchiseOrderService.updateStatus(orderB.id, 'DISPATCHED' as any, undefined, INTERNAL_HQ_ACTOR);
     await FranchiseOrderService.updateStatus(orderB.id, 'DELIVERED' as any, undefined, INTERNAL_HQ_ACTOR);
 
-    const invoiceB = await GSTInvoiceService.generateFranchiseInvoice(orderB.id, true); // Inter-state
+    const invoiceB = await GSTInvoiceService.generateFranchiseInvoice(orderB.id, true, { role: 'SUPER_ADMIN' }); // Inter-state
     console.log(`   - Franchise B GST Inter-State Invoice Generated: IGST ₹${invoiceB.igst.toFixed(2)}, Total ₹${invoiceB.grandTotal.toFixed(2)}`);
 
     const itemB = await prisma.inventoryItem.findFirst({

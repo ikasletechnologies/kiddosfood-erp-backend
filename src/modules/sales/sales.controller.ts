@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
 import prisma from '../../lib/prisma';
 import { SalesService, SalesWorkflowError } from './sales.service';
+import { AppError } from '../../middleware/error.middleware';
+import { HQ_OWNER, isSuperAdmin, ownerKeyOf } from '../../utils/ownership.util';
 
 export class SalesController {
   // ─── Quotations ──────────────────────────────────────────────────────────────
@@ -436,12 +438,41 @@ export class SalesController {
 
   static async getDeliveryChallan(req: Request, res: Response) {
     try {
+      await SalesController.assertChallanAccess(req, req.params.id, 'SENDER_OR_RECEIVER');
       const challan = await SalesService.getDeliveryChallanById(req.params.id);
       if (!challan) return res.status(404).json({ error: 'Delivery challan not found' });
       res.json(challan);
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: (error as Error).message });
     }
+  }
+
+  /**
+   * Branch isolation for a challan named by id. The sending branch (a blank
+   * source means HQ) may do anything with it; the receiving franchise may only
+   * see it, confirm delivery and raise a return.
+   */
+  private static async assertChallanAccess(req: Request, challanId: string, access: 'SENDER' | 'SENDER_OR_RECEIVER') {
+    const user = (req as any).user;
+    if (isSuperAdmin(user)) return;
+    const challan = await prisma.deliveryChallan.findUnique({ where: { id: challanId }, select: { sourceFranchiseId: true, franchiseId: true } });
+    if (!challan) throw new AppError('Delivery challan not found', 404);
+    if (user?.franchiseId) {
+      const own = await ownerKeyOf(user.franchiseId);
+      if (own === await ownerKeyOf(challan.sourceFranchiseId)) return;
+      if (access === 'SENDER_OR_RECEIVER' && own !== HQ_OWNER && challan.franchiseId === user.franchiseId) return;
+    }
+    throw new AppError('Forbidden: this delivery challan belongs to a different franchise.', 403);
+  }
+
+  /** The branch a list is limited to; undefined means every branch (super admin). */
+  private static branchScope(req: Request): string | undefined {
+    const user = (req as any).user;
+    return isSuperAdmin(user) ? undefined : user?.franchiseId || '__UNASSIGNED__';
+  }
+
+  private static dcErrorStatus(error: unknown): number {
+    return (error as AppError).statusCode || (SalesController.isDcBusinessError((error as Error).message) ? 400 : 500);
   }
 
   // Business-rule rejections (dedup checks, stock/quantity guards, invalid
@@ -453,10 +484,11 @@ export class SalesController {
 
   static async deleteDeliveryChallan(req: Request, res: Response) {
     try {
+      await SalesController.assertChallanAccess(req, req.params.id, 'SENDER');
       res.json(await SalesService.deleteDeliveryChallan(req.params.id));
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 
@@ -467,52 +499,60 @@ export class SalesController {
       const payload = { ...req.body };
       if (user?.role !== 'SUPER_ADMIN') {
         // Enforce franchise isolation: branch users can ONLY dispatch from their own franchise
-        payload.sourceFranchiseId = user?.franchiseId;
+        if (!user?.franchiseId) throw new AppError('Your account has no franchise assigned, so it cannot create a delivery challan.', 403);
+        payload.sourceFranchiseId = user.franchiseId;
+        if (payload.sourceInvoiceId) {
+          const invoice = await prisma.order.findUnique({ where: { id: payload.sourceInvoiceId }, select: { franchiseId: true } });
+          if (invoice?.franchiseId !== user.franchiseId) throw new AppError('Forbidden: this invoice belongs to a different franchise.', 403);
+        }
       }
       const challan = await SalesService.createDeliveryChallan(payload, userId);
       res.status(201).json(challan);
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 
   static async updateDeliveryChallan(req: Request, res: Response) {
     try {
       const userId = (req as any).user?.userId || 'system';
+      await SalesController.assertChallanAccess(req, req.params.id, 'SENDER');
       const challan = await SalesService.updateDeliveryChallan(req.params.id, req.body, userId);
       res.json(challan);
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 
   static async markDeliveryChallanDelivered(req: Request, res: Response) {
     try {
       const userId = (req as any).user?.userId || 'system';
+      await SalesController.assertChallanAccess(req, req.params.id, 'SENDER_OR_RECEIVER');
       const challan = await SalesService.markChallanDelivered(req.params.id, req.body, userId);
       res.json(challan);
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 
   static async convertDeliveryChallanToSale(req: Request, res: Response) {
     try {
       const userId = (req as any).user?.userId || 'system';
+      await SalesController.assertChallanAccess(req, req.params.id, 'SENDER');
       const result = await SalesService.convertDeliveryChallanToSale(req.params.id, userId);
       res.json(result);
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 
   static async getTransitStock(req: Request, res: Response) {
     try {
-      res.json(await SalesService.getTransitStock());
+      res.json(await SalesService.getTransitStock(SalesController.branchScope(req)));
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }
@@ -520,7 +560,7 @@ export class SalesController {
 
   static async getDispatchTracking(req: Request, res: Response) {
     try {
-      res.json(await SalesService.getDispatchTracking({ status: req.query.status as string }));
+      res.json(await SalesService.getDispatchTracking({ status: req.query.status as string, franchiseId: SalesController.branchScope(req) }));
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }
@@ -528,7 +568,7 @@ export class SalesController {
 
   static async getDeliveryChallanReturns(req: Request, res: Response) {
     try {
-      res.json(await SalesService.getDeliveryChallanReturns({ challanId: req.query.challanId as string }));
+      res.json(await SalesService.getDeliveryChallanReturns({ challanId: req.query.challanId as string, franchiseId: SalesController.branchScope(req) }));
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }
@@ -537,22 +577,27 @@ export class SalesController {
   static async createDeliveryChallanReturn(req: Request, res: Response) {
     try {
       const userId = (req as any).user?.userId || 'system';
+      await SalesController.assertChallanAccess(req, req.body.challanId, 'SENDER_OR_RECEIVER');
       const ret = await SalesService.createDeliveryChallanReturn(req.body, userId);
       res.status(201).json(ret);
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 
   static async receiveDeliveryChallanReturn(req: Request, res: Response) {
     try {
       const userId = (req as any).user?.userId || 'system';
+      const pending = await prisma.deliveryChallanReturn.findUnique({ where: { id: req.params.id }, select: { challanId: true } });
+      if (!pending) throw new AppError('Return not found.', 404);
+      // Returned goods go back into the sender's stock, so the sender receives them.
+      await SalesController.assertChallanAccess(req, pending.challanId, 'SENDER');
       const ret = await SalesService.receiveDeliveryChallanReturn(req.params.id, req.body.itemConditions || [], userId);
       res.json(ret);
     } catch (error) {
       const message = (error as Error).message;
-      res.status(SalesController.isDcBusinessError(message) ? 400 : 500).json({ error: message });
+      res.status(SalesController.dcErrorStatus(error)).json({ error: message });
     }
   }
 

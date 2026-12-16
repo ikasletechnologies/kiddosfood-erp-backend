@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { FranchiseService } from '../franchise/franchise.service';
 import { FinanceService } from '../finance/finance.service';
@@ -225,13 +226,27 @@ export class WarehouseService {
     });
   }
 
+  /**
+   * Runs a bin write with its warehouse locked, so the "code already exists"
+   * check and the write cannot be split by a second request for the same code.
+   */
+  private static async withWarehouseLock<T>(warehouseId: string, write: (tx: Prisma.TransactionClient) => Promise<T>): Promise<T> {
+    return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Warehouse" WHERE id = ${warehouseId} FOR NO KEY UPDATE`;
+      return write(tx);
+    });
+  }
+
   static async createCentralBin(data: { code?: string; description?: string; capacity?: number | null }) {
     const warehouse = await this.centralWarehouse();
     if (!data.code?.trim()) throw new Error('Bin code is required.');
     const capacity = data.capacity == null ? null : this.positiveQuantity(data.capacity, 'Capacity');
-    const existing = await prisma.warehouseBin.findFirst({ where: { warehouseId: warehouse.id, code: data.code.trim().toUpperCase() } });
-    if (existing) throw new Error(`Bin code "${existing.code}" already exists in the Central Warehouse.`);
-    return prisma.warehouseBin.create({ data: { warehouseId: warehouse.id, code: data.code.trim().toUpperCase(), description: data.description?.trim() || null, capacity } });
+    const code = data.code.trim().toUpperCase();
+    return this.withWarehouseLock(warehouse.id, async (tx) => {
+      const existing = await tx.warehouseBin.findFirst({ where: { warehouseId: warehouse.id, code } });
+      if (existing) throw new Error(`Bin code "${existing.code}" already exists in the Central Warehouse.`);
+      return tx.warehouseBin.create({ data: { warehouseId: warehouse.id, code, description: data.description?.trim() || null, capacity } });
+    });
   }
 
   static async updateCentralBin(binId: string, data: { code?: string; description?: string; capacity?: number | null }) {
@@ -241,8 +256,6 @@ export class WarehouseService {
     if (data.code !== undefined) {
       if (!data.code.trim()) throw new Error('Bin code is required.');
       update.code = data.code.trim().toUpperCase();
-      const existing = await prisma.warehouseBin.findFirst({ where: { warehouseId: warehouse.id, code: update.code, NOT: { id: bin.id } } });
-      if (existing) throw new Error(`Bin code "${existing.code}" already exists in the Central Warehouse.`);
     }
     if (data.description !== undefined) update.description = data.description.trim() || null;
     if (data.capacity !== undefined) {
@@ -251,7 +264,13 @@ export class WarehouseService {
       if (capacity !== null && capacity + 0.001 < occupied) throw new Error(`Capacity cannot be less than the current quantity (${occupied}).`);
       update.capacity = capacity;
     }
-    return prisma.warehouseBin.update({ where: { id: bin.id }, data: update });
+    return this.withWarehouseLock(warehouse.id, async (tx) => {
+      if (update.code) {
+        const existing = await tx.warehouseBin.findFirst({ where: { warehouseId: warehouse.id, code: update.code, NOT: { id: bin.id } } });
+        if (existing) throw new Error(`Bin code "${existing.code}" already exists in the Central Warehouse.`);
+      }
+      return tx.warehouseBin.update({ where: { id: bin.id }, data: update });
+    });
   }
 
   static async deleteCentralBin(binId: string) {
@@ -617,20 +636,22 @@ export class WarehouseService {
 
   static async createBin(warehouseId: string, code: string, description?: string) {
     const cleanCode = code.trim().toUpperCase();
-    const existing = await prisma.warehouseBin.findFirst({
-      where: { warehouseId, code: cleanCode },
-    });
-    if (existing) {
-      throw new Error(`Bin code "${cleanCode}" already exists in this warehouse.`);
-    }
+    return this.withWarehouseLock(warehouseId, async (tx) => {
+      const existing = await tx.warehouseBin.findFirst({
+        where: { warehouseId, code: cleanCode },
+      });
+      if (existing) {
+        throw new Error(`Bin code "${cleanCode}" already exists in this warehouse.`);
+      }
 
-    return prisma.warehouseBin.create({
-      data: { warehouseId, code: cleanCode, description: description?.trim() || null },
-      include: {
-        warehouse: {
-          select: { id: true, name: true, code: true, location: true, status: true, type: true },
+      return tx.warehouseBin.create({
+        data: { warehouseId, code: cleanCode, description: description?.trim() || null },
+        include: {
+          warehouse: {
+            select: { id: true, name: true, code: true, location: true, status: true, type: true },
+          },
         },
-      },
+      });
     });
   }
 
@@ -639,28 +660,30 @@ export class WarehouseService {
     if (!current) throw new Error('Bin not found');
 
     const cleanCode = code.trim().toUpperCase();
-    const existing = await prisma.warehouseBin.findFirst({
-      where: {
-        warehouseId: current.warehouseId,
-        code: cleanCode,
-        NOT: { id: binId },
-      },
-    });
-    if (existing) {
-      throw new Error(`Bin code "${cleanCode}" already exists in this warehouse.`);
-    }
-
-    return prisma.warehouseBin.update({
-      where: { id: binId },
-      data: {
-        code: cleanCode,
-        description: description !== undefined ? (description?.trim() || null) : undefined,
-      },
-      include: {
-        warehouse: {
-          select: { id: true, name: true, code: true, location: true, status: true, type: true },
+    return this.withWarehouseLock(current.warehouseId, async (tx) => {
+      const existing = await tx.warehouseBin.findFirst({
+        where: {
+          warehouseId: current.warehouseId,
+          code: cleanCode,
+          NOT: { id: binId },
         },
-      },
+      });
+      if (existing) {
+        throw new Error(`Bin code "${cleanCode}" already exists in this warehouse.`);
+      }
+
+      return tx.warehouseBin.update({
+        where: { id: binId },
+        data: {
+          code: cleanCode,
+          description: description !== undefined ? (description?.trim() || null) : undefined,
+        },
+        include: {
+          warehouse: {
+            select: { id: true, name: true, code: true, location: true, status: true, type: true },
+          },
+        },
+      });
     });
   }
 

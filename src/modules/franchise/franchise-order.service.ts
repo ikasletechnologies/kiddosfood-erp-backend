@@ -11,6 +11,7 @@ import { FranchiseService } from './franchise.service';
 import SocketService from '../../lib/socket';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog } from '../../lib/audit-log';
+import { documentIdForSubmission } from '../../utils/submission-key.util';
 
 function generateOrderNumber(): string {
   const ts = Date.now().toString(36).toUpperCase();
@@ -369,7 +370,27 @@ export class FranchiseOrderService {
     priority?: string;
     notes?: string;
     items: Array<{ productId: string; quantity: number }>;
+    /** One key per submit; repeating it returns the order already placed. */
+    idempotencyKey?: string;
+    userId?: string;
   }) {
+    const submissionId = documentIdForSubmission('FRANCHISE_ORDER', data.userId, data.idempotencyKey);
+    const findSubmitted = async () => submissionId
+      ? prisma.franchiseOrder.findUnique({ where: { id: submissionId }, include: { items: { include: { product: true } }, franchise: true } })
+      : null;
+    const submitted = await findSubmitted();
+    if (submitted) return submitted;
+    try {
+      return await this.placeOrder(data, submissionId);
+    } catch (error) {
+      // A parallel copy of this same submit may have won; return its order.
+      const winner = await findSubmitted();
+      if (winner) return winner;
+      throw error;
+    }
+  }
+
+  private static async placeOrder(data: Parameters<typeof FranchiseOrderService.createOrder>[0], submissionId?: string) {
     const orderType = data.orderType ?? FranchiseOrderType.REQUEST;
     return prisma.$transaction(async tx => {
       // Load products to validate and price them
@@ -442,6 +463,7 @@ export class FranchiseOrderService {
 
       const order = await tx.franchiseOrder.create({
         data: {
+          ...(submissionId ? { id: submissionId } : {}),
           orderNumber: generateOrderNumber(),
           franchiseId: data.franchiseId,
           orderType,
@@ -463,7 +485,10 @@ export class FranchiseOrderService {
         },
       });
 
-      // 3. Create Franchise Ledger Entry (DEBIT)
+      // 3. Create Franchise Ledger Entry (DEBIT). The franchise row is locked so
+      // two orders placed together both land in the outstanding balance (NO KEY:
+      // a plain FOR UPDATE would deadlock with the orders' foreign-key locks).
+      await tx.$queryRaw`SELECT id FROM "Franchise" WHERE id = ${data.franchiseId} FOR NO KEY UPDATE`;
       const currentFranchise = await tx.franchise.findUnique({ where: { id: data.franchiseId } });
       const newOutstanding = (currentFranchise?.outstandingAmount || 0) + grandTotal;
 
