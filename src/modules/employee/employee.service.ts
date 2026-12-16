@@ -1,7 +1,6 @@
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { AuthService } from '../auth/auth.service';
-import { assertStrongPassword } from '../users/user.service';
 import crypto from 'crypto';
 
 async function generateEmployeeCode() {
@@ -60,14 +59,13 @@ export class EmployeeService {
 
       // 1. If no userId provided, create a new User account for the employee
       if (!userId || userId.trim() === '' || userId === 'null' || userId === 'undefined') {
-        // No shared default password: every employee login used to be created
-        // ACTIVE as a FRANCHISE_ADMIN with password "emp123" and a guessable
-        // email. Now a login is active only if a strong password is supplied;
-        // otherwise it is created disabled with a random, unknowable password
-        // until an admin sets one (reset-password) and activates it.
-        const hasPassword = typeof data.password === 'string' && data.password.length > 0;
-        if (hasPassword) assertStrongPassword(data.password);
-        const passwordHash = await AuthService.hashPassword(hasPassword ? data.password : crypto.randomBytes(32).toString('base64'));
+        // This row only names the employee; it is not a login. The one
+        // non-HQ role is FRANCHISE_ADMIN, so an active account here would be a
+        // franchise admin with no franchise. It is always created disabled
+        // with a random, unknowable password. Franchise logins are created by
+        // a Super Admin in Franchise > Administrators.
+        if (data.password) throw new AppError('Employee records do not include a login. Create franchise logins from Franchise > Administrators.', 400);
+        const passwordHash = await AuthService.hashPassword(crypto.randomBytes(32).toString('base64'));
 
         const newUser = await tx.user.create({
           data: {
@@ -76,7 +74,7 @@ export class EmployeeService {
             phone: data.mobile,
             passwordHash,
             role: 'FRANCHISE_ADMIN',
-            is_active: hasPassword
+            is_active: false
           }
         });
         userId = newUser.id;

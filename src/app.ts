@@ -506,7 +506,8 @@ app.get('/api/franchise/warehouse/status', authenticate, authorizeRole(['SUPER_A
 app.post('/api/franchise/warehouse/setup', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.setupWarehouse);
 
 app.get('/api/franchise', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getAll);
-app.post('/api/franchise', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.create);
+// Creating a franchise also creates its admin login, so only HQ may do it.
+app.post('/api/franchise', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.create);
 app.get('/api/franchise/requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getRequests);
 app.post('/api/franchise/requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.createRequest);
 app.post('/api/franchise/fulfill', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.fulfillRequest);
@@ -517,7 +518,7 @@ app.get('/api/franchise/:id/photo', authenticate, authorizeRole(['SUPER_ADMIN','
 app.get('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getOne);
 app.post('/api/franchise/:id/verify-password', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.verifyDashboardPassword);
 app.patch('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.update);
-app.delete('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.deleteFranchise);
+app.delete('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.deleteFranchise);
 
 // Franchise Product Requests (franchise → home house)
 app.get('/api/franchise/product-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getProductRequests);
@@ -624,7 +625,7 @@ app.get('/api/crm/reports/client-performance', authenticate, authorizeRole(['FRA
 
 // ─── Employee Management ──────────────────────────────────────────────────────
 app.get('/api/employees', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getAll);
-app.post('/api/employees', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.create);
+app.post('/api/employees', authenticate, authorizeRole(['SUPER_ADMIN']), EmployeeController.create);
 app.get('/api/employees/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.getOne);
 app.patch('/api/employees/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), EmployeeController.update);
 

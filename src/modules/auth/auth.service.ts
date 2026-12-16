@@ -5,6 +5,13 @@ import { AppError } from '../../middleware/error.middleware';
 import { UserRole } from '@prisma/client';
 import { writeAuditLog } from '../../lib/audit-log';
 
+/** Deleting a franchise must also end access for its logins. */
+async function assertFranchiseOpen(user: { role: UserRole; franchiseId: string | null }) {
+  if (user.role !== UserRole.FRANCHISE_ADMIN || !user.franchiseId) return;
+  const franchise = await prisma.franchise.findUnique({ where: { id: user.franchiseId }, select: { status: true } });
+  if (franchise?.status === 'DELETED') throw new AppError('This franchise has been removed. Please contact the Super Admin.', 403);
+}
+
 export class AuthService {
   static async hashPassword(password: string): Promise<string> {
     const salt = await bcrypt.genSalt(10);
@@ -34,6 +41,7 @@ export class AuthService {
     // 2. Check password
     const isMatch = await this.comparePassword(password, user.passwordHash);
     if (!isMatch) throw new AppError('Invalid credentials', 401);
+    await assertFranchiseOpen(user);
 
     // 3. Prepare payload
     const payload: TokenPayload = {
@@ -101,6 +109,7 @@ export class AuthService {
     const user = storedToken.user;
     // A deactivated account must not keep minting tokens via refresh.
     if (!user.is_active) throw new AppError('Account is inactive. Please contact admin.', 403);
+    await assertFranchiseOpen(user);
     const newPayload: TokenPayload = {
       userId: user.id,
       email: user.email || undefined,
@@ -133,7 +142,7 @@ export class AuthService {
   }
 
   static async register(
-    data: { fullName: string; email: string; phone?: string; password: string; role?: UserRole },
+    data: { fullName: string; email: string; phone?: string; password: string; role?: UserRole; franchiseId?: string },
     actingUser?: { userId?: string; role?: string; franchiseId?: string | null } | null
   ) {
     // Audit C-01 (defence in depth behind the route guard): only an
@@ -157,6 +166,10 @@ export class AuthService {
       throw new AppError('User with this email or phone already exists', 400);
     }
 
+    const role = data.role || UserRole.FRANCHISE_ADMIN;
+    const { resolveLoginFranchise } = await import('../users/user.service');
+    const franchiseId = await resolveLoginFranchise(role, data.franchiseId);
+
     // 2. Hash password
     const passwordHash = await this.hashPassword(data.password);
 
@@ -168,7 +181,8 @@ export class AuthService {
           email: data.email,
           phone: data.phone,
           passwordHash,
-          role: data.role || UserRole.FRANCHISE_ADMIN,
+          role,
+          franchiseId,
           is_active: true
         }
       });

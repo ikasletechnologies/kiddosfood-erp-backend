@@ -57,13 +57,51 @@ export class GSTInvoiceService {
       ? computeIsInterState(order.franchise.location, hqLocation)
       : isInterState;
 
-    const lineItems = order.items.map(item => {
+    // Once HQ has billed the order, that tax invoice is the document: its
+    // number, date, lines and total. A second, made-up number for the same
+    // supply would not match HQ's books or GST returns.
+    const billed = await prisma.order.findFirst({
+      where: {
+        sourceQuotationId: order.id,
+        partyType: 'FRANCHISE',
+        status: { not: 'CANCELLED' },
+        invoice: { status: { not: 'CANCELLED' } },
+      },
+      orderBy: { createdAt: 'desc' },
+      include: { invoice: true, orderItems: { include: { product: true } } },
+    });
+
+    const lineItems = billed ? billed.orderItems.map(item => {
+      const taxable = item.quantity * item.price * (1 - item.discountPct / 100);
+      const tax = item.taxAmount ?? 0;
+      // The rate the saved tax was charged at, not today's product master.
+      const gstRate = item.taxAmount != null && taxable > 0 ? Math.round((tax / taxable) * 10000) / 100 : item.product.taxPercent ?? 0;
+      const half = Number((tax / 2).toFixed(2));
+      return {
+        productName: item.product.name,
+        sku: item.product.sku,
+        hsnCode: item.product.hsnCode ?? 'N/A',
+        quantity: item.quantity,
+        unit: item.unit,
+        unitPrice: Number(item.price.toFixed(2)),
+        discountPct: item.discountPct,
+        subtotal: Number(taxable.toFixed(2)),
+        gstRate,
+        cgst: resolvedInterState ? 0 : half,
+        sgst: resolvedInterState ? 0 : Number((tax - half).toFixed(2)),
+        igst: resolvedInterState ? Number(tax.toFixed(2)) : 0,
+        total: Number((taxable + tax).toFixed(2)),
+      };
+    }) : order.items.map(item => {
       const gst = calculateGST(item.totalAmount, item.product.taxPercent ?? 5, resolvedInterState);
       return {
         productName: item.product.name,
+        sku: item.product.sku,
         hsnCode: item.product.hsnCode ?? 'N/A',
         quantity: item.quantity,
+        unit: 'NONE',
         unitPrice: Number(item.unitPrice.toFixed(2)),
+        discountPct: 0,
         subtotal: Number(item.totalAmount.toFixed(2)),
         gstRate: item.product.taxPercent ?? 5,
         cgst: gst.cgst,
@@ -77,14 +115,19 @@ export class GSTInvoiceService {
     const totalCGST  = Number(lineItems.reduce((s, l) => s + l.cgst, 0).toFixed(2));
     const totalSGST  = Number(lineItems.reduce((s, l) => s + l.sgst, 0).toFixed(2));
     const totalIGST  = Number(lineItems.reduce((s, l) => s + l.igst, 0).toFixed(2));
-    const grandTotal = Number((subtotal + totalCGST + totalSGST + totalIGST).toFixed(2));
+    const linesTotal = Number((subtotal + totalCGST + totalSGST + totalIGST).toFixed(2));
+    const grandTotal = billed ? billed.invoice!.finalAmount : linesTotal;
 
     return {
-      invoiceNumber: `INV-${order.orderNumber}`,
+      billed: Boolean(billed),
+      // Null until HQ bills the order; the screen then shows it as an order.
+      invoiceNumber: billed?.invoiceNum ?? null,
       orderNumber: order.orderNumber,
       franchise: order.franchise.name,
       franchiseLocation: order.franchise.location,
-      issuedAt: new Date().toISOString(),
+      stateOfSupply: billed?.stateOfSupply ?? null,
+      isInterState: resolvedInterState,
+      issuedAt: (billed?.invoice?.createdAt ?? order.createdAt).toISOString(),
       lineItems,
       subtotal,
       cgst: totalCGST,

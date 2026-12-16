@@ -18,5 +18,6 @@ export const registerSchema = z.object({
     phone: z.string().optional(),
     password: z.string().min(8),
     role: z.enum(['SUPER_ADMIN', 'FRANCHISE_ADMIN']).optional(),
+    franchiseId: z.string().optional(),
   }),
 });

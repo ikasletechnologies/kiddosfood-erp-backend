@@ -58,6 +58,10 @@ export class FranchiseController {
       const actor=(req as any).user;
       if(!actor || (actor.role!=='SUPER_ADMIN' && (!actor.franchiseId || actor.franchiseId!==req.params.id))) return res.status(403).json({error:'Access denied to other franchise details'});
       const { name, location, ownerName, contactNum, status } = req.body;
+      if (actor.role !== 'SUPER_ADMIN' && status !== undefined) {
+        const current = await prisma.franchise.findUnique({ where: { id: req.params.id }, select: { status: true } });
+        if (current?.status !== status) return res.status(403).json({ error: 'Only a Super Admin can change a franchise status' });
+      }
       const updateData: any = {};
       if (name !== undefined) updateData.name = name;
       if (location !== undefined) updateData.location = location;
@@ -118,6 +122,7 @@ export class FranchiseController {
   static async getRequests(req: Request, res: Response) {
     try {
       const requests = await prisma.stockRequest.findMany({
+        where: IsolationUtil.getFranchiseFilter((req as any).user),
         include: { franchise: true, items: { include: { inventoryItem: true } } },
         orderBy: { requestedAt: 'desc' }
       });
@@ -129,7 +134,9 @@ export class FranchiseController {
 
   static async createRequest(req: Request, res: Response) {
     try {
-      const { franchiseId, items } = req.body;
+      const { items } = req.body;
+      const franchiseId = await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body.franchiseId);
+      if (!franchiseId) return res.status(400).json({ error: 'A franchise is required for this request' });
       const request = await prisma.stockRequest.create({
         data: {
           franchiseId,
@@ -164,7 +171,9 @@ export class FranchiseController {
 
   static async getAllTransfers(req: Request, res: Response) {
     try {
+        const scope = IsolationUtil.getFranchiseFilter((req as any).user).franchiseId;
         const transfers = await prisma.stockTransfer.findMany({
+            ...(scope ? { where: { OR: [{ fromBranchId: scope }, { toBranchId: scope }] } } : {}),
             include: { fromBranch: true, toBranch: true, items: true },
             orderBy: { createdAt: 'desc' }
         });
@@ -178,6 +187,11 @@ export class FranchiseController {
     try {
       const { status } = req.body;
       const user = (req as any).user;
+      if (user.role !== 'SUPER_ADMIN') {
+        const own = user.franchiseId && await prisma.stockTransfer.findFirst({ where: { id: req.params.id, ...(status === 'COMPLETED' ? { toBranchId: user.franchiseId } : { fromBranchId: user.franchiseId }) }, select: { id: true } });
+        // The sender ships or cancels; only the receiver confirms receipt.
+        if (!own) return res.status(403).json({ error: 'Access denied to this transfer' });
+      }
       const transfer = await LogisticsService.updateTransferStatus(req.params.id, status, user.userId);
       res.json(transfer);
     } catch (error: any) {
@@ -191,7 +205,7 @@ export class FranchiseController {
     try {
       const user = (req as any).user;
       const where: any = { requestType: 'PRODUCT_REQUEST' };
-      if (user.franchiseId) where.franchiseId = user.franchiseId;
+      Object.assign(where, IsolationUtil.getFranchiseFilter(user));
 
       const requests = await prisma.franchiseRequest.findMany({
         where,
@@ -206,7 +220,9 @@ export class FranchiseController {
 
   static async createProductRequest(req: Request, res: Response) {
     try {
-      const { franchiseId, products } = req.body;
+      const { products } = req.body;
+      const franchiseId = await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body.franchiseId);
+      if (!franchiseId) return res.status(400).json({ error: 'A franchise is required for this request' });
       const request = await prisma.franchiseRequest.create({
         data: {
           franchiseId,
@@ -224,7 +240,8 @@ export class FranchiseController {
 
   static async deleteProductRequest(req: Request, res: Response) {
     try {
-      await prisma.franchiseRequest.delete({ where: { id: req.params.id } });
+      const { count } = await prisma.franchiseRequest.deleteMany({ where: { id: req.params.id, ...IsolationUtil.getFranchiseFilter((req as any).user) } });
+      if (!count) return res.status(404).json({ error: 'Request not found' });
       res.json({ message: 'Request deleted' });
     } catch (error: any) {
       res.status(500).json({ error: error.message });

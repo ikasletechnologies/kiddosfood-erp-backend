@@ -13,6 +13,23 @@ export function assertStrongPassword(password: unknown) {
   }
 }
 
+const cleanId = (value: unknown): string | null =>
+  typeof value === 'string' && value.trim() !== '' && value !== 'undefined' && value !== 'null' ? value : null;
+
+/**
+ * Every franchise login must belong to a franchise: without one the account
+ * sees empty lists and cannot save anything. A Super Admin works for HQ and is
+ * never tied to one.
+ */
+export async function resolveLoginFranchise(role: UserRole, franchiseId: unknown, db: any = prisma): Promise<string | null> {
+  if (role !== UserRole.FRANCHISE_ADMIN) return null;
+  const id = cleanId(franchiseId);
+  if (!id) throw new AppError('Select the franchise this login belongs to.', 400);
+  const franchise = await db.franchise.findUnique({ where: { id }, select: { status: true } });
+  if (!franchise || franchise.status === 'DELETED') throw new AppError('The selected franchise was not found.', 400);
+  return id;
+}
+
 export class UserService {
   static async getAll(skip = 0, take = 20) {
     return prisma.user.findMany({
@@ -46,8 +63,11 @@ export class UserService {
     branchId?: string;
   }, actingUserId?: string) {
     try {
-      // 1. Check if user exists
-      const existing = await prisma.user.findUnique({ where: { email: data.email } });
+      // 1. Check if user exists (login matches the email exactly, so a second
+      // spelling of one address would be a confusing duplicate)
+      const email = typeof data.email === 'string' ? data.email.trim() : '';
+      if (!email) throw new AppError('Email is required', 400);
+      const existing = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
       if (existing) throw new AppError('User with this email already exists', 400);
 
       // 2. Hash Password — no default password: a missing/short one used to
@@ -56,22 +76,18 @@ export class UserService {
       const passwordHash = await AuthService.hashPassword(data.password!);
 
       // 3. Cleanup IDs
-      const franchiseId = (data.franchiseId && data.franchiseId.trim() !== '' && data.franchiseId !== 'undefined' && data.franchiseId !== 'null')
-        ? data.franchiseId
-        : null;
-
-      const branchId = (data.branchId && data.branchId.trim() !== '' && data.branchId !== 'undefined' && data.branchId !== 'null')
-        ? data.branchId
-        : null;
+      const role = data.role || UserRole.FRANCHISE_ADMIN;
+      const franchiseId = await resolveLoginFranchise(role, data.franchiseId);
+      const branchId = cleanId(data.branchId);
 
       // 4. Create
       const created = await prisma.user.create({
         data: {
           fullName: data.fullName,
-          email: data.email,
+          email,
           phone: data.phone,
           passwordHash,
-          role: data.role || UserRole.FRANCHISE_ADMIN,
+          role,
           franchiseId: franchiseId,
           branchId: branchId,
           is_active: true
@@ -156,12 +172,16 @@ export class UserService {
       const existingUser = await prisma.user.findUnique({ where: { id } });
       if (!existingUser) throw new AppError('User not found', 404);
 
-      const updateData = { ...data };
-      if (updateData.franchiseId === '' || updateData.franchiseId === 'null' || updateData.franchiseId === 'undefined') {
-        updateData.franchiseId = null;
+      // Only real account fields: anything else in the body is ignored rather
+      // than handed to the database.
+      const updateData: any = {};
+      for (const key of ['fullName', 'email', 'phone', 'role', 'franchiseId', 'branchId', 'is_active', 'password']) {
+        if (data[key] !== undefined) updateData[key] = data[key];
       }
-      if (updateData.branchId === '' || updateData.branchId === 'null' || updateData.branchId === 'undefined') {
-        updateData.branchId = null;
+      if ('branchId' in updateData) updateData.branchId = cleanId(updateData.branchId);
+      if ('role' in updateData || 'franchiseId' in updateData) {
+        const wanted = 'franchiseId' in updateData ? updateData.franchiseId : existingUser.franchiseId;
+        updateData.franchiseId = await resolveLoginFranchise(updateData.role ?? existingUser.role, wanted);
       }
 
       if (updateData.email) {
@@ -173,6 +193,7 @@ export class UserService {
 
       // Handle password update if provided
       if (updateData.password && updateData.password.trim() !== '') {
+        assertStrongPassword(updateData.password);
         updateData.passwordHash = await AuthService.hashPassword(updateData.password);
       }
       delete updateData.password;
@@ -182,6 +203,13 @@ export class UserService {
         data: updateData,
         include: { franchise: true }
       });
+
+      // Tokens carry the role and franchise, so old sessions must not outlive
+      // a change of access or password.
+      const accessChanged = updated.role !== existingUser.role || updated.franchiseId !== existingUser.franchiseId || (existingUser.is_active && !updated.is_active);
+      if (accessChanged || updateData.passwordHash) {
+        await prisma.refreshToken.updateMany({ where: { userId: id, isRevoked: false }, data: { isRevoked: true } });
+      }
 
       if (actingUserId) {
         const roleChanged = 'role' in updateData && updateData.role !== existingUser.role;
