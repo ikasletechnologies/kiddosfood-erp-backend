@@ -65,6 +65,21 @@ before(async () => {
   own = await furnish(A.id, faA, `MINE${uid()}`.toUpperCase());
   foreign = await furnish(B.id, faB, `THEIRS${uid()}`.toUpperCase(), THEIR_COST);
   hqOnly = await furnish(hq.id, sa, `HQONLY${uid()}`.toUpperCase(), HQ_COST);
+  // What only HQ has: suppliers, purchase bills, production, its own bins and
+  // the other franchise's supply orders.
+  const m = hqOnly.mark;
+  const vendor = await prisma.vendor.create({ data: { name: `Vendor ${m}`, contact: `9${Math.floor(1e8 + Math.random() * 9e8)}` } });
+  const raw = await prisma.inventoryItem.create({ data: { name: `Raw ${m}`, sku: `RM-${m}`, category: 'RAW_MATERIAL', unit: 'KG', currentStock: 10, franchiseId: null, costPrice: HQ_COST } });
+  const po = await prisma.procurementOrder.create({ data: { vendorId: vendor.id, poNumber: `PO-${m}`, totalAmount: 500, notes: `PO ${m}`, franchiseId: hq.id, status: 'RECEIVED', poItems: { create: [{ inventoryItemId: raw.id, quantity: 10, price: HQ_COST }] } } as any });
+  await prisma.vendorInvoice.create({ data: { vendorId: vendor.id, poId: po.id, invoiceNumber: `BILL-${m}`, amount: 500, status: 'PENDING' } });
+  await prisma.vendorLedger.create({ data: { vendorId: vendor.id, amount: 500, referenceType: 'PURCHASE', paymentMode: 'CASH', type: 'CREDIT', note: `VL ${m}` } as any });
+  await prisma.payment.create({ data: { paymentNumber: `VPAY-${m}`, paidAmount: 5, status: 'PAID', flow: 'OUT', entityType: 'VENDOR', entityId: vendor.id, accountId: hqOnly.account.id, transactionRef: `VRef ${m}` } });
+  const name = `Store ${m}`;
+  const store = await prisma.warehouse.create({ data: { name, nameKey: name.toLowerCase() } });
+  await prisma.warehouseBin.create({ data: { warehouseId: store.id, code: `BIN-${m}` } });
+  await prisma.franchiseOrder.create({ data: { orderNumber: `FO-${foreign.mark}`, franchiseId: B.id, totalAmount: 100, items: { create: [{ productId: hqOnly.product.id, quantity: 1, unitPrice: 100, totalAmount: 100 }] } } as any });
+  await prisma.franchiseLedger.create({ data: { franchiseId: B.id, type: 'DEBIT', amount: 100, balanceAfter: 100, referenceType: 'ORDER', referenceId: `FO-${foreign.mark}` } });
+  await prisma.stockRequest.create({ data: { franchiseId: B.id, requestedBy: `Req ${foreign.mark}` } });
   srv = await startServer();
 });
 after(async () => { await srv?.close(); });

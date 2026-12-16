@@ -8154,7 +8154,9 @@ export class FinanceService {
     // that omits datasetType) still gets the original combined
     // customers+vendors dataset, unchanged.
     const includeReceivables = opts?.datasetType !== 'PAYABLE';
-    const includeVendors = opts?.datasetType !== 'RECEIVABLE' && !requestedPartyType;
+    // Vendors are HQ's: a branch has no business with them.
+    const isBranch = !!franchiseId && franchiseId !== (await FranchiseService.getHqFranchiseOrNull())?.id;
+    const includeVendors = opts?.datasetType !== 'RECEIVABLE' && !requestedPartyType && !isBranch;
 
     const [receivableRows, vendors] = await Promise.all([
       includeReceivables
