@@ -24,16 +24,21 @@ export class AuthService {
 
   static async login(identifier: string, password: string) {
     // 1. Find user by email or phone
-    const user = await prisma.user.findFirst({
+    // Spaces and capitals are typing noise in an email (phone keyboards
+    // capitalise the first letter), so they must not fail a correct login. An
+    // exact match still wins where two old accounts differ only by capitals.
+    const id = identifier.trim();
+    const matches = await prisma.user.findMany({
       where: {
         OR: [
-          { email: identifier },
-          { phone: identifier }
+          { email: { equals: id.replace(/[\\%_]/g, '\\$&'), mode: 'insensitive' } },
+          { phone: id }
         ]
       },
       // passwordHash is globally omitted (src/lib/prisma.ts); login is the one reader.
       omit: { passwordHash: false }
     });
+    const user = matches.find(m => m.email === id || m.phone === id) ?? (matches.length === 1 ? matches[0] : null);
 
     if (!user) throw new AppError('Invalid credentials', 401);
     if (!user.is_active) throw new AppError('Account is inactive. Please contact admin.', 403);

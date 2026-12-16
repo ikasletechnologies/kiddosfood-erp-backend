@@ -182,6 +182,7 @@ import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
+import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
 import { documentIdForSubmission } from '../../utils/submission-key.util';
 
 
@@ -738,7 +739,7 @@ export class FinanceService {
       .map((inv) => {
         const direct = inv.payments.filter(p => p.status === 'PAID' && !p.isCancelled).reduce((s, p) => s + (p.paidAmount || 0), 0);
         const allocated = inv.allocations
-          .filter(a => a.payment.status === 'PAID' && !a.payment.isCancelled && a.payment.invoiceId !== inv.id)
+          .filter(a => ['PAID', 'SUCCESS'].includes(a.payment.status) && !a.payment.isCancelled && a.payment.invoiceId !== inv.id)
           .reduce((s, a) => s + (a.amount || 0), 0);
         const paidSoFar = round2(direct + allocated);
         return {
@@ -1132,7 +1133,7 @@ export class FinanceService {
       // receipt (PaymentAllocation) — that money is real and allocated here
       // even though the parent Payment.invoiceId points at no single invoice.
       const activeAllocations = await tx.paymentAllocation.findMany({
-        where: { invoiceId, payment: { status: "PAID", isCancelled: false } }
+        where: { invoiceId, payment: { status: { in: ["PAID", "SUCCESS"] }, isCancelled: false } }
       });
       if (activePayments.length > 0 || activeAllocations.length > 0) {
         throw new Error("Cannot cancel an invoice with active payments. Please cancel payments first.");
@@ -1185,7 +1186,7 @@ export class FinanceService {
    * a second call finds the INVOICE_CANCEL restock already present and does
    * nothing.
    */
-  private static async restoreInvoiceStock(tx: any, orderId: string, invoiceNum: string, userId: string) {
+  static async restoreInvoiceStock(tx: any, orderId: string, invoiceNum: string, userId: string, note = `Stock restored — Invoice ${invoiceNum} cancelled`) {
     const already = await tx.stockMovement.count({ where: { referenceType: 'INVOICE_CANCEL', referenceId: orderId } });
     if (already > 0) return;
 
@@ -1212,7 +1213,7 @@ export class FinanceService {
         movementType: 'SALES_RETURN_IN',
         referenceType: 'INVOICE_CANCEL',
         referenceId: orderId,
-        note: `Stock restored — Invoice ${invoiceNum} cancelled`,
+        note,
         userId,
         warehouseId: m.warehouseId,
       });
@@ -1667,7 +1668,8 @@ export class FinanceService {
         where: {
           invoiceId,
           payment: {
-            status: 'PAID',
+            // SUCCESS: a branch's own payment to HQ on its franchise order.
+            status: { in: ['PAID', 'SUCCESS'] },
             isCancelled: false,
             OR: [
               { invoiceId: null },
@@ -2089,6 +2091,10 @@ export class FinanceService {
               : 'UNPAID';
           await tx.invoice.update({ where: { id: invId }, data: { status: newStatus } });
           await tx.order.update({ where: { id: invoiceRow.orderId }, data: { paymentStatus: newStatus } });
+          if (flow === 'IN') {
+            const share = isMultiInvoice ? parseFloat(rawAllocations!.find((a) => a.invoiceId === invId)!.amount as any) : amount;
+            await applyInvoiceReceiptToOrder(tx, payment, invId, share);
+          }
         }
       }
 
@@ -2424,6 +2430,16 @@ export class FinanceService {
 
     await this.reverseCustomerLedgerEntries(tx, { referenceId: p.id, referenceTypes: ['PAYMENT'], note });
 
+    // An HQ receipt on a franchise order's invoice credited the franchise,
+    // keyed by the payment id.
+    const onFranchise = await tx.franchiseLedger.groupBy({ by: ['franchiseId', 'type'], where: { referenceId: p.id }, _sum: { amount: true } });
+    for (const franchiseId of new Set<string>(onFranchise.map((r: any) => r.franchiseId))) {
+      const of = (type: string) => onFranchise.find((r: any) => r.franchiseId === franchiseId && r.type === type)?._sum.amount || 0;
+      if (p.sourceModule !== 'FRANCHISE') {
+        await postFranchiseLedger(tx, { franchiseId, change: of('CREDIT') - of('DEBIT'), referenceType: FranchiseLedgerRefType.ADJUSTMENT, referenceId: p.id, note });
+      }
+    }
+
     // Franchise payments post a CREDIT keyed by the order number (not the
     // payment id), so reverse by amount, keyed to this payment for idempotency.
     if (p.sourceModule === 'FRANCHISE' && p.entityType === 'FRANCHISE' && p.entityId && isPostedPayment(p.status)) {
@@ -2467,6 +2483,8 @@ export class FinanceService {
       const status = paid >= inv.finalAmount - 0.01 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID';
       await tx.invoice.update({ where: { id }, data: { status } });
       await tx.order.update({ where: { id: inv.orderId }, data: { paymentStatus: status } });
+      const franchiseOrder = await franchiseOrderOfInvoice(tx, id);
+      if (franchiseOrder) await syncFranchiseOrderPaid(tx, franchiseOrder.id);
     }
     if (p.orderId && invoiceIds.size === 0) {
       const order = await tx.order.findUnique({ where: { id: p.orderId } });
@@ -2539,17 +2557,7 @@ export class FinanceService {
     // Franchise order (franchise payments are linked by order number).
     if (p.sourceModule === 'FRANCHISE' && p.linkedDocId) {
       const fo = await tx.franchiseOrder.findFirst({ where: { OR: [{ orderNumber: p.linkedDocId }, { id: p.linkedDocId }] } });
-      if (fo) {
-        const agg = await tx.payment.aggregate({
-          where: { OR: [{ linkedDocId: fo.orderNumber }, { linkedDocId: fo.id }], status: 'SUCCESS', isCancelled: false },
-          _sum: { paidAmount: true }
-        });
-        const paid = agg._sum.paidAmount || 0;
-        await tx.franchiseOrder.update({
-          where: { id: fo.id },
-          data: { paymentStatus: paid >= fo.totalAmount - 0.001 ? 'PAID' : paid > 0 ? 'PARTIAL' : 'UNPAID' }
-        });
-      }
+      if (fo) await syncFranchiseOrderPaid(tx, fo.id);
     }
   }
 
@@ -2822,6 +2830,17 @@ export class FinanceService {
       const resolvedInvoicePartyType: 'CUSTOMER' | 'DEALER' | 'FRANCHISE' =
         data.partyType === 'DEALER' ? 'DEALER' : data.partyType === 'FRANCHISE' ? 'FRANCHISE' : 'CUSTOMER';
 
+      // A franchise order's goods leave HQ when the order is dispatched. Its
+      // invoice records the sale only, and never issues stock a second time.
+      if (sourceFranchiseOrder) {
+        if (sourceFranchiseOrder.status === 'DISPATCHED' || sourceFranchiseOrder.status === 'DELIVERED') {
+          data = { ...data, items: data.items.map(line => ({ ...line, lotAllocations: undefined, inventoryBatchId: undefined })) };
+        } else {
+          await freeOrderStockForBilling(tx, sourceFranchiseOrder);
+        }
+      }
+      const noStockIssue = deferred || !!sourceChallan || !!sourceFranchiseOrder;
+
       if (deferred || (!sourceChallan && data.items.some(line => line.lotAllocations !== undefined))) data = { ...data, items: await InvoiceFulfilmentService.prepareInvoiceItems(tx, data.items, sellerFranchiseId, data.pendingAllocationConfirmed === true) };
       // 1. Validate real available stock for all items before invoice creation
       const itemsToDeduct: Array<{
@@ -2845,14 +2864,14 @@ export class FinanceService {
       for (const [idx, item] of data.items.entries()) {
         const lotId = (item.inventoryBatchId || '').trim();
         if (!lotId || Number(item.qty ?? item.quantity ?? 0) <= 0) continue;
-        const lot = await LotPricingService.resolveSaleLot(tx, { productId: item.productId, productName: item.productName, inventoryBatchId: lotId, unit: item.unit }, { franchiseId: sellerFranchiseId, referenceOnly: deferred || !!sourceChallan });
+        const lot = await LotPricingService.resolveSaleLot(tx, { productId: item.productId, productName: item.productName, inventoryBatchId: lotId, unit: item.unit }, { franchiseId: sellerFranchiseId, referenceOnly: noStockIssue });
         lotLines.set(idx, lot);
         const prior = lotClaims.get(lotId);
         lotClaims.set(lotId, { qty: (prior?.qty || 0) + Number(item.qty ?? item.quantity ?? 0) * lot.factor, label: lot.lotNumber });
       }
-      if (!deferred && !sourceChallan && lotClaims.size) await LotPricingService.assertLotStock(tx, lotClaims);
+      if (!noStockIssue && lotClaims.size) await LotPricingService.assertLotStock(tx, lotClaims);
 
-      for (const [lineIdx, checkItem] of (deferred || sourceChallan ? [] : data.items).entries()) {
+      for (const [lineIdx, checkItem] of (noStockIssue ? [] : data.items).entries()) {
         const checkQty = Number(checkItem.qty ?? checkItem.quantity ?? 0);
         if (checkQty <= 0) continue;
         const lotLine = lotLines.get(lineIdx);
@@ -3198,6 +3217,16 @@ export class FinanceService {
         const difference = newTotal - oldTotal;
 
         const statusToSet = fOrder.status === 'PENDING' ? 'APPROVED' : fOrder.status;
+        const quantityChanges = await matchOrderToInvoice(tx, fOrder, hq?.id, orderItemsData);
+        if (quantityChanges?.length) {
+          await writeAuditLog(tx, {
+            module: 'FRANCHISE_ORDER',
+            action: 'QUANTITIES_BILLED',
+            recordId: fOrder.id,
+            newValue: { orderNumber: fOrder.orderNumber, invoiceNum, changes: quantityChanges },
+            actor: data.actor ? { userId: data.actor.userId, role: data.actor.role, franchiseId: data.actor.franchiseId ?? null } : null
+          });
+        }
 
         await tx.franchiseOrder.update({
           where: { id: data.sourceFranchiseOrderId },
@@ -3210,28 +3239,12 @@ export class FinanceService {
           }
         });
 
-        if (Math.abs(difference) > 0.001) {
-          await tx.$queryRaw`SELECT id FROM "Franchise" WHERE id = ${fOrder.franchiseId} FOR NO KEY UPDATE`;
-          const currentFranchise = await tx.franchise.findUnique({ where: { id: fOrder.franchiseId } });
-          const newOutstanding = (currentFranchise?.outstandingAmount || 0) + difference;
-
-          await tx.franchiseLedger.create({
-            data: {
-              franchiseId: fOrder.franchiseId,
-              type: difference > 0 ? LedgerType.DEBIT : LedgerType.CREDIT,
-              amount: Math.abs(difference),
-              balanceAfter: newOutstanding,
-              referenceType: FranchiseLedgerRefType.ORDER,
-              referenceId: fOrder.orderNumber,
-              note: `Invoice ${invoiceNum} adjustment (Delivery: ₹${deliveryCharge}, Tax: ₹${totalTax.toFixed(2)})`,
-            }
-          });
-
-          await tx.franchise.update({
-            where: { id: fOrder.franchiseId },
-            data: { outstandingAmount: newOutstanding }
-          });
-        }
+        await postFranchiseLedger(tx, {
+          franchiseId: fOrder.franchiseId, change: difference, referenceType: FranchiseLedgerRefType.ORDER, referenceId: fOrder.orderNumber,
+          note: `Invoice ${invoiceNum} adjustment (Delivery: ₹${deliveryCharge}, Tax: ₹${totalTax.toFixed(2)})`,
+        });
+        // What the branch already paid on the order counts on this invoice too.
+        await syncFranchiseOrderPaid(tx, fOrder.id);
 
         try {
           SocketService.io.emit('franchise-order-updated', {

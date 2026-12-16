@@ -12,6 +12,8 @@ import SocketService from '../../lib/socket';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog } from '../../lib/audit-log';
 import { documentIdForSubmission } from '../../utils/submission-key.util';
+import { requirePositiveAmount } from '../../utils/ownership.util';
+import { activeInvoiceForOrder, franchiseOrderPaidAmount, postFranchiseLedger, syncFranchiseOrderPaid } from './franchise-order-billing';
 
 function generateOrderNumber(): string {
   const ts = Date.now().toString(36).toUpperCase();
@@ -260,105 +262,126 @@ export function assertFranchiseOrderTransition(
   }
 }
 
+// The branch's own record of a product: HQ's unit, tax rate, HSN and selling
+// prices, with the price the branch paid as its cost. A record an earlier
+// receipt created without those (no HSN, no selling price) is completed here;
+// values the branch set itself are never replaced.
+async function branchStockItem(tx: any, franchiseId: string, product: any, hqItem: any, paidPrice: number) {
+  // Match by SKU alone when the product has one (name matching collapsed
+  // distinct weight variants onto one row).
+  const existing = product.sku
+    ? await tx.inventoryItem.findFirst({ where: { franchiseId, sku: { equals: product.sku, mode: 'insensitive' } } })
+    : await tx.inventoryItem.findFirst({ where: { franchiseId, name: { equals: product.name, mode: 'insensitive' } } });
+
+  const prices = ['basePrice', 'customerPrice', 'dealerPrice', 'franchisePrice', 'mrp'] as const;
+  if (existing) {
+    const missing: Record<string, unknown> = {};
+    if (hqItem) {
+      if (!existing.hsnCode && hqItem.hsnCode) missing.hsnCode = hqItem.hsnCode;
+      if (!existing.hsnCode && !(existing.customerPrice > 0)) missing.gstRate = hqItem.gstRate;
+      for (const key of prices) if (!(Number(existing[key]) > 0) && Number(hqItem[key]) > 0) missing[key] = hqItem[key];
+    }
+    return Object.keys(missing).length ? tx.inventoryItem.update({ where: { id: existing.id }, data: missing }) : existing;
+  }
+
+  return tx.inventoryItem.create({
+    data: {
+      name: product.name,
+      sku: product.sku || `SKU-${Math.random().toString(36).substring(2, 7).toUpperCase()}`,
+      category: 'FINISHED_GOOD',
+      currentStock: 0,
+      unit: hqItem?.unit || 'PC',
+      baseUnitId: hqItem?.baseUnitId || null,
+      franchiseId,
+      basePrice: hqItem?.basePrice || product.basePrice,
+      costPrice: paidPrice,
+      gstRate: hqItem?.gstRate ?? product.taxPercent ?? 5,
+      hsnCode: hqItem?.hsnCode || null,
+      customerPrice: hqItem?.customerPrice || 0,
+      dealerPrice: hqItem?.dealerPrice || 0,
+      franchisePrice: hqItem?.franchisePrice || 0,
+      mrp: hqItem?.mrp ?? null,
+      isActive: true
+    }
+  });
+}
+
 // Receipt at the franchise: credit its stock from the lots HQ dispatched
 // (reservation allocations), falling back to the order price for any
-// untracked remainder. Runs inside updateStatus's locked transaction.
+// untracked remainder. The lots keep HQ's batch number, dates and expiry and
+// land in the branch's own warehouse. Runs inside updateStatus's locked
+// transaction.
 async function creditFranchiseStockOnDelivery(tx: any, order: { id: string; franchiseId: string; orderNumber: string }, hq: any) {
-  const id = order.id;
   const fullOrder = await tx.franchiseOrder.findUniqueOrThrow({
-    where: { id },
-    include: { items: { include: { product: true } } },
+    where: { id: order.id },
+    include: { items: { include: { product: true } }, franchise: { select: { primaryWarehouseId: true } } },
   });
+  const warehouseId = fullOrder.franchise.primaryWarehouseId || undefined;
 
   const reservation = await tx.inventoryReservation.findUnique({
-    where: { franchiseOrderId: id },
-    include: { allocations: { include: { inventoryBatch: true } } }
+    where: { franchiseOrderId: order.id },
+    include: { allocations: { include: { inventoryBatch: { include: { productBatch: { select: { expiryDate: true, mfgDate: true } } } } } } }
   });
 
   for (const item of fullOrder.items) {
-    if (item.productType !== ProductType.FINISHED_GOOD) continue;
-    const product = item.product;
-    // Match by SKU alone when the product has one (name matching collapsed
-    // distinct weight variants onto one row).
-    const invItem = product.sku
-      ? await tx.inventoryItem.findFirst({ where: { franchiseId: order.franchiseId, sku: product.sku } })
-      : await tx.inventoryItem.findFirst({ where: { franchiseId: order.franchiseId, name: { equals: product.name, mode: 'insensitive' } } });
+    if (item.productType !== ProductType.FINISHED_GOOD || !(item.quantity > 0)) continue;
+    const hqItem = await findHqStockItem(tx, hq?.id || null, item.product);
+    const branchItem = await branchStockItem(tx, order.franchiseId, item.product, hqItem, item.unitPrice);
 
-    let targetInvItem = invItem;
-    if (!targetInvItem) {
-      const sku = product.sku || `SKU-${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-      targetInvItem = await tx.inventoryItem.create({
-        data: {
-          name: product.name,
-          sku,
-          category: 'FINISHED_GOOD',
-          currentStock: 0,
-          unit: 'PC',
-          franchiseId: order.franchiseId,
-          basePrice: product.basePrice,
-          costPrice: item.unitPrice,
-          isActive: true
-        }
-      });
-    }
-
-    const hqInvItem = await findHqStockItem(tx, hq?.id || null, product);
-    let totalProcessedQty = 0;
-
-    if (reservation && hqInvItem) {
-      const itemAllocs = reservation.allocations.filter((a: any) => a.inventoryItemId === hqInvItem.id && a.consumedQty > 0);
-      for (const alloc of itemAllocs) {
-        if (totalProcessedQty >= item.quantity) break;
-        const receiptQty = Math.min(alloc.consumedQty, item.quantity - totalProcessedQty);
-        const trueUnitCost = alloc.inventoryBatch.unitCost || item.unitPrice;
-        const batchNum = alloc.inventoryBatch.batchNumber;
-
-        await InventoryService.recordMovement(tx, {
-          itemId: targetInvItem.id,
-          type: 'TRANSFER_IN',
-          quantity: receiptQty,
-          referenceType: 'FRANCHISE_ORDER',
-          referenceId: id,
-          note: `Received from HQ dispatch (Order ${fullOrder.orderNumber} Batch ${batchNum})`,
-          receiveAtCost: { unitCost: trueUnitCost, batchNumber: batchNum }
-        });
-        await tx.productBatch.create({
-          data: {
-            productId: item.productId,
-            franchiseId: order.franchiseId,
-            quantity: receiptQty,
-            batchCode: batchNum,
-            expiryDate: alloc.inventoryBatch.expDate || new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
-          }
-        });
-        totalProcessedQty += receiptQty;
-      }
-    }
-
-    if (totalProcessedQty < item.quantity) {
-      const fallbackQty = item.quantity - totalProcessedQty;
+    const receive = async (quantity: number, lot: { unitCost: number; batchNumber: string; lotNumber?: string; mfgDate?: Date | null; expDate?: Date | null }) => {
       await InventoryService.recordMovement(tx, {
-        itemId: targetInvItem.id,
+        itemId: branchItem.id,
         type: 'TRANSFER_IN',
-        quantity: fallbackQty,
+        quantity,
         referenceType: 'FRANCHISE_ORDER',
-        referenceId: id,
-        note: `Received from HQ dispatch (Order ${fullOrder.orderNumber})`,
-        receiveAtCost: { unitCost: item.unitPrice, batchNumber: `FO-${fullOrder.orderNumber}` }
+        referenceId: order.id,
+        warehouseId,
+        note: `Received from HQ dispatch (Order ${fullOrder.orderNumber} Batch ${lot.batchNumber})`,
+        receiveAtCost: lot
       });
       await tx.productBatch.create({
         data: {
           productId: item.productId,
           franchiseId: order.franchiseId,
-          quantity: fallbackQty,
-          batchCode: `RECV-${order.orderNumber.substring(3)}-${item.productId.substring(0, 4)}`,
-          expiryDate: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+          quantity,
+          batchCode: lot.batchNumber,
+          warehouseId: warehouseId || null,
+          ...(lot.mfgDate ? { mfgDate: lot.mfgDate } : {}),
+          expiryDate: lot.expDate || null,
         }
       });
+    };
+
+    let received = 0;
+    for (const alloc of hqItem ? reservation?.allocations || [] : []) {
+      if (alloc.inventoryItemId !== hqItem.id || !(alloc.consumedQty > 0)) continue;
+      if (received >= item.quantity) break;
+      const lot = alloc.inventoryBatch;
+      const quantity = Math.min(alloc.consumedQty, item.quantity - received);
+      await receive(quantity, {
+        unitCost: lot.unitCost || item.unitPrice,
+        batchNumber: lot.batchNumber,
+        lotNumber: lot.lotNumber || undefined,
+        mfgDate: lot.mfgDate || lot.productBatch?.mfgDate,
+        expDate: lot.expDate || lot.productBatch?.expiryDate,
+      });
+      received += quantity;
+    }
+    // Stock HQ never tracked by lot: its expiry is unknown, so none is invented.
+    if (item.quantity - received > 0.0001) {
+      await receive(item.quantity - received, { unitCost: item.unitPrice, batchNumber: `FO-${fullOrder.orderNumber}` });
     }
   }
 }
 
+// Money HQ took directly on a franchise order's invoice (Payment In), as
+// opposed to the branch paying on the order.
+const HQ_RECEIPTS = {
+  payments: { where: { status: 'PAID', isCancelled: false }, select: { paidAmount: true } },
+  allocations: { where: { payment: { status: 'PAID', isCancelled: false, invoiceId: null } }, select: { amount: true } },
+};
+const receivedByHq = (invoice: { payments: Array<{ paidAmount: number }>; allocations: Array<{ amount: number }> }) =>
+  invoice.payments.reduce((sum, p) => sum + p.paidAmount, 0) + invoice.allocations.reduce((sum, a) => sum + a.amount, 0);
 
 export class FranchiseOrderService {
   // ─── Create Order ──────────────────────────────────────────────────────────
@@ -414,6 +437,8 @@ export class FranchiseOrderService {
 
       for (const reqItem of data.items) {
         const product = products.find(p => p.id === reqItem.productId)!;
+        requirePositiveAmount(reqItem.quantity, `Quantity of "${product.name}"`);
+        if (!Number.isInteger(Number(reqItem.quantity))) throw new AppError(`Quantity of "${product.name}" must be a whole number of packs.`, 400);
 
         // FINISHED_GOOD under a STOCK order → check available stock from InventoryItem at HQ.
         // REQUEST orders (Make to Order) skip this check entirely: the franchise is asking
@@ -620,13 +645,14 @@ export class FranchiseOrderService {
         OR: [
           { sourceQuotationId: { in: orderIds } },
           { invoice: { notes: { in: orderNumbers.map(num => `Franchise Order Ref: ${num}`) } } },
-        ]
+        ],
+        status: { not: 'CANCELLED' },
       },
-      include: { invoice: true }
+      include: { invoice: { include: HQ_RECEIPTS } }
     });
 
-    const invoiceByOrderId = new Map<string, { id: string; invoiceNum: string; status: string; finalAmount: number }>();
-    const invoiceByOrderNumber = new Map<string, { id: string; invoiceNum: string; status: string; finalAmount: number }>();
+    const invoiceByOrderId = new Map<string, { id: string; invoiceNum: string; status: string; finalAmount: number; hqReceipts: number }>();
+    const invoiceByOrderNumber = new Map<string, { id: string; invoiceNum: string; status: string; finalAmount: number; hqReceipts: number }>();
 
     for (const so of salesOrders) {
       if (so.invoice) {
@@ -635,6 +661,7 @@ export class FranchiseOrderService {
           invoiceNum: so.invoiceNum,
           status: so.invoice.status,
           finalAmount: so.invoice.finalAmount,
+          hqReceipts: receivedByHq(so.invoice),
         };
         if (so.sourceQuotationId) {
           invoiceByOrderId.set(so.sourceQuotationId, invData);
@@ -655,11 +682,11 @@ export class FranchiseOrderService {
         ...(paymentsByOrder.get(order.id) || []),
       ];
       const uniquePayments = Array.from(new Map(orderPaymentsRaw.map(p => [p.id, p])).values());
-      const paidAmountSum = uniquePayments.reduce((sum, p) => sum + (p.paidAmount || 0), 0);
+      const paidAmountSum = uniquePayments.reduce((sum, p) => sum + (p.paidAmount || 0), 0) + (inv?.hqReceipts || 0);
       const effectivePaidAmount = order.paymentStatus === 'PAID' ? Math.max(paidAmountSum, order.totalAmount) : paidAmountSum;
       const balanceDue = Math.max(0, Number((order.totalAmount - effectivePaidAmount).toFixed(2)));
       const effectivePaymentStatus = balanceDue <= 0.001 ? 'PAID' : (effectivePaidAmount > 0 ? 'PARTIAL' : order.paymentStatus);
-      const hqReceived = uniquePayments.length > 0 && uniquePayments.every(p => p.approvedBy !== null && p.approvedBy !== undefined && p.approvedBy !== '');
+      const hqReceived = paidAmountSum > 0 && uniquePayments.every(p => p.approvedBy !== null && p.approvedBy !== undefined && p.approvedBy !== '');
       const franchisePaid = paidAmountSum > 0;
 
       // Dynamically re-evaluate fulfillment readiness for active orders against live HQ inventory
@@ -767,9 +794,10 @@ export class FranchiseOrderService {
         OR: [
           { sourceQuotationId: order.id },
           { invoice: { notes: { contains: order.orderNumber } } }
-        ]
+        ],
+        status: { not: 'CANCELLED' },
       },
-      include: { invoice: true }
+      include: { invoice: { include: HQ_RECEIPTS } }
     });
 
     const inv = salesOrder?.invoice ? {
@@ -777,6 +805,7 @@ export class FranchiseOrderService {
       invoiceNum: salesOrder.invoiceNum,
       status: salesOrder.invoice.status,
       finalAmount: salesOrder.invoice.finalAmount,
+      hqReceipts: receivedByHq(salesOrder.invoice),
     } : null;
 
     const payments = await prisma.payment.findMany({
@@ -794,11 +823,11 @@ export class FranchiseOrderService {
     });
 
     const uniquePayments = Array.from(new Map(payments.map(p => [p.id, p])).values());
-    const paidAmountSum = uniquePayments.reduce((sum, p) => sum + (p.paidAmount || 0), 0);
+    const paidAmountSum = uniquePayments.reduce((sum, p) => sum + (p.paidAmount || 0), 0) + (inv?.hqReceipts || 0);
     const effectivePaidAmount = order.paymentStatus === 'PAID' ? Math.max(paidAmountSum, order.totalAmount) : paidAmountSum;
     const balanceDue = Math.max(0, Number((order.totalAmount - effectivePaidAmount).toFixed(2)));
     const effectivePaymentStatus = balanceDue <= 0.001 ? 'PAID' : (effectivePaidAmount > 0 ? 'PARTIAL' : order.paymentStatus);
-    const hqReceived = uniquePayments.length > 0 && uniquePayments.every(p => p.approvedBy !== null && p.approvedBy !== undefined && p.approvedBy !== '');
+    const hqReceived = paidAmountSum > 0 && uniquePayments.every(p => p.approvedBy !== null && p.approvedBy !== undefined && p.approvedBy !== '');
     const franchisePaid = paidAmountSum > 0;
 
     return {
@@ -900,35 +929,26 @@ export class FranchiseOrderService {
           throw new AppError('This order has payments recorded against it. Cancel those payments before cancelling the order.', 409);
         }
 
+        const invoice = await activeInvoiceForOrder(tx, id);
+        if (invoice) {
+          throw new AppError(`This order is billed on invoice ${invoice.invoiceNum}. Cancel that invoice before cancelling the order.`, 409);
+        }
+
         await InventoryReservationService.releaseReservation(tx, id);
 
         // Reverse the receivable posted when the order was created
         // (FranchiseLedger ORDER debit + Franchise.outstandingAmount).
-        const orderDebit = await tx.franchiseLedger.aggregate({
-          where: { franchiseId: order.franchiseId, referenceType: FranchiseLedgerRefType.ORDER, referenceId: order.orderNumber, type: LedgerType.DEBIT },
-          _sum: { amount: true }
+        // Its ORDER rows net to what the order still charges, including any
+        // invoice that raised or lowered it.
+        const rows = await tx.franchiseLedger.findMany({
+          where: { franchiseId: order.franchiseId, referenceId: order.orderNumber, referenceType: { in: [FranchiseLedgerRefType.ORDER, FranchiseLedgerRefType.ADJUSTMENT] } },
+          select: { type: true, amount: true }
         });
-        const alreadyReversed = await tx.franchiseLedger.aggregate({
-          where: { franchiseId: order.franchiseId, referenceType: FranchiseLedgerRefType.ADJUSTMENT, referenceId: order.orderNumber, type: LedgerType.CREDIT },
-          _sum: { amount: true }
+        const charged = rows.reduce((sum, row) => sum + (row.type === LedgerType.DEBIT ? row.amount : -row.amount), 0);
+        await postFranchiseLedger(tx, {
+          franchiseId: order.franchiseId, change: -charged, referenceType: FranchiseLedgerRefType.ADJUSTMENT, referenceId: order.orderNumber,
+          note: `Order ${order.orderNumber} cancelled — reversal of order debit`,
         });
-        const toReverse = Number(((orderDebit._sum.amount || 0) - (alreadyReversed._sum.amount || 0)).toFixed(2));
-        if (toReverse > 0.009) {
-          const franchise = await tx.franchise.findUniqueOrThrow({ where: { id: order.franchiseId }, select: { outstandingAmount: true } });
-          const newOutstanding = (franchise.outstandingAmount || 0) - toReverse;
-          await tx.franchiseLedger.create({
-            data: {
-              franchiseId: order.franchiseId,
-              type: LedgerType.CREDIT,
-              amount: toReverse,
-              balanceAfter: newOutstanding,
-              referenceType: FranchiseLedgerRefType.ADJUSTMENT,
-              referenceId: order.orderNumber,
-              note: `Order ${order.orderNumber} cancelled — reversal of order debit`,
-            }
-          });
-          await tx.franchise.update({ where: { id: order.franchiseId }, data: { outstandingAmount: newOutstanding } });
-        }
 
         const reason = typeof extra?.notes === 'string' ? extra.notes.trim().slice(0, 500) : '';
         if (reason) updateData.notes = order.notes ? `${order.notes}\nCancelled: ${reason}` : `Cancelled: ${reason}`;
@@ -939,6 +959,15 @@ export class FranchiseOrderService {
         if (isNaN(actual.getTime())) throw new AppError('Invalid actualDispatchDate.', 400);
         updateData.actualDispatchDate = actual;
         updateData.delayStatus = order.expectedDispatchDate && actual > order.expectedDispatchDate ? 'DELAYED' : 'ON_TIME';
+
+        // Invoices raised before billing and dispatch were joined had already
+        // taken the goods out of stock: put them back, so this dispatch is
+        // the one and only issue.
+        const billedOrder = await tx.order.findFirst({ where: { sourceQuotationId: id, status: { not: 'CANCELLED' } }, select: { id: true, invoiceNum: true } });
+        if (billedOrder && await tx.stockMovement.count({ where: { referenceType: 'ORDER', referenceId: billedOrder.id, movementType: 'SALES_OUT' } })) {
+          await FinanceService.restoreInvoiceStock(tx, billedOrder.id, billedOrder.invoiceNum, actor.userId || 'system', `Stock of invoice ${billedOrder.invoiceNum} moves with the dispatch of order ${order.orderNumber}`);
+          await tx.order.update({ where: { id: billedOrder.id }, data: { inventory_deducted: true } });
+        }
 
         // Deduct HQ batch stock for FINISHED_GOOD items (FIFO), from the
         // reservation made at approval (or one made now if none is active).
@@ -1012,19 +1041,22 @@ export class FranchiseOrderService {
 
   // ─── Payment ───────────────────────────────────────────────────────────
   static async recordPayment(id: string, amount?: number, accountId?: string, paidBy?: string, isHqAdmin: boolean = false) {
+    if (amount !== undefined && amount !== null) amount = requirePositiveAmount(amount, 'Payment amount');
     return prisma.$transaction(async (tx) => {
+      // One payment at a time per order: two clicks must not pay twice.
+      await tx.$queryRaw`SELECT id FROM "FranchiseOrder" WHERE id = ${id} FOR UPDATE`;
       const order = await tx.franchiseOrder.findUnique({
         where: { id },
         include: { franchise: true }
       });
-      if (!order) throw new Error('Order not found');
+      if (!order) throw new AppError('Order not found', 404);
+      if (order.status === FranchiseOrderStatus.CANCELLED) throw new AppError('A cancelled order cannot be paid.', 409);
 
       const existingPayments = await tx.payment.findMany({
         where: {
           OR: [
             { linkedDocId: order.orderNumber },
-            { linkedDocId: order.id },
-            { transactionRef: { contains: order.orderNumber } }
+            { linkedDocId: order.id }
           ],
           status: 'SUCCESS',
           isCancelled: false
@@ -1033,7 +1065,6 @@ export class FranchiseOrderService {
       });
 
       const hq = await FranchiseService.getHqFranchiseOrNull(tx);
-      const currentFranchise = await tx.franchise.findUnique({ where: { id: order.franchiseId } });
 
       if (isHqAdmin) {
         // ─── FLOW A: SUPER ADMIN / HQ CONFIRMS RECEIPT OF FRANCHISE'S EXISTING PAYMENT ───
@@ -1088,10 +1119,10 @@ export class FranchiseOrderService {
           }
         });
 
-        // 3. Keep Order Payment Status as PAID (or update if needed)
-        const updatedOrder = await tx.franchiseOrder.update({
+        // 3. A part payment leaves the order part paid, confirmed or not.
+        await syncFranchiseOrderPaid(tx, id);
+        const updatedOrder = await tx.franchiseOrder.findUniqueOrThrow({
           where: { id },
-          data: { paymentStatus: 'PAID' },
           include: { items: { include: { product: true } }, franchise: true },
         });
 
@@ -1099,22 +1130,15 @@ export class FranchiseOrderService {
 
       } else {
         // ─── FLOW B: FRANCHISE ADMIN PAYS HQ (SOURCE TRANSACTION FROM FRANCHISE ACCOUNT) ───
-        if (order.paymentStatus === 'PAID') {
-          throw new Error('This order has already been fully paid.');
-        }
-
-        const alreadyPaid = existingPayments.reduce((sum, p) => sum + p.paidAmount, 0);
+        // Counts money HQ took on this order's invoice as well.
+        const alreadyPaid = await franchiseOrderPaidAmount(tx, order, (await activeInvoiceForOrder(tx, id))?.id);
         const balanceDue = Math.max(0, Number((order.totalAmount - alreadyPaid).toFixed(2)));
 
         if (balanceDue <= 0.001) {
-          await tx.franchiseOrder.update({
-            where: { id },
-            data: { paymentStatus: 'PAID' }
-          });
-          throw new Error('This order has already been fully paid.');
+          throw new AppError('This order has already been fully paid.', 409);
         }
 
-        const requestedAmount = (amount && amount > 0) ? amount : balanceDue;
+        const requestedAmount = amount ?? balanceDue;
         const payAmount = Math.min(requestedAmount, balanceDue);
         if (!(payAmount > 0)) {
           throw new Error('Payment amount must be greater than zero.');
@@ -1155,7 +1179,9 @@ export class FranchiseOrderService {
         }
 
         // 3. Debit Franchise Account (OUTFLOW)
-        await AccountService.adjustBalance(tx, franchiseAcc.id, payAmount, 'OUTFLOW');
+        if (!(await AccountService.debitIfSufficient(tx, franchiseAcc.id, payAmount))) {
+          throw new AppError(`Insufficient balance in "${franchiseAcc.name}".`, 409);
+        }
 
         // 4. Record SINGLE Source Payment (approvedBy is null until HQ confirms receipt)
         await tx.payment.create({
@@ -1176,31 +1202,16 @@ export class FranchiseOrderService {
           }
         });
 
-        // 5. Update Franchise Ledger (CREDIT reducing outstanding balance to HQ)
-        const newOutstanding = (currentFranchise?.outstandingAmount || 0) - payAmount;
-        await tx.franchiseLedger.create({
-          data: {
-            franchiseId: order.franchiseId,
-            type: LedgerType.CREDIT,
-            amount: payAmount,
-            balanceAfter: newOutstanding,
-            referenceType: FranchiseLedgerRefType.PAYMENT,
-            referenceId: order.orderNumber,
-            note: `Payment to HQ for order ${order.orderNumber} via ${franchiseAcc.name}`,
-          }
+        // 5. The branch owes HQ that much less.
+        await postFranchiseLedger(tx, {
+          franchiseId: order.franchiseId, change: -payAmount, referenceType: FranchiseLedgerRefType.PAYMENT, referenceId: order.orderNumber,
+          note: `Payment to HQ for order ${order.orderNumber} via ${franchiseAcc.name}`,
         });
 
-        // 6. Update Franchise Outstanding Amount
-        await tx.franchise.update({
-          where: { id: order.franchiseId },
-          data: { outstandingAmount: newOutstanding }
-        });
-
-        // 7. Update Franchise Order Payment Status
-        const newPaymentStatus = (alreadyPaid + payAmount >= order.totalAmount - 0.001) ? 'PAID' : 'PARTIAL';
-        const updatedOrder = await tx.franchiseOrder.update({
+        // 6. Paid status of the order, and of its invoice.
+        await syncFranchiseOrderPaid(tx, id);
+        const updatedOrder = await tx.franchiseOrder.findUniqueOrThrow({
           where: { id },
-          data: { paymentStatus: newPaymentStatus },
           include: { items: { include: { product: true } }, franchise: true },
         });
 

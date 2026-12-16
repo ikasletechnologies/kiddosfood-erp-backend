@@ -55,7 +55,7 @@ test('service-level guard: register() without a SUPER_ADMIN actor is refused', a
 });
 
 test('SUPER_ADMIN can register a user; the action is audited and no hash is returned', async () => {
-  const body = newUser('FRANCHISE_ADMIN');
+  const body = { ...newUser('FRANCHISE_ADMIN'), franchiseId: franchiseA.id };
   const res = await call(srv.base, 'POST', '/api/auth/register', tokenFor(sa), body);
   assert.equal(res.status, 201, JSON.stringify(res.body));
   assert.equal(res.body.user.role, 'FRANCHISE_ADMIN');

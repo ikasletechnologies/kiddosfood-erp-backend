@@ -3,13 +3,23 @@ import { expiryCutoff } from './lot-eligibility';
 
 export class InventoryReservationService {
 
+  /** Quantity of an item held by active reservations. */
+  static async heldQty(tx: any, inventoryItemId: string): Promise<number> {
+    const held = await tx.inventoryReservationAllocation.aggregate({
+      where: { inventoryItemId, reservation: { status: 'ACTIVE' } },
+      _sum: { reservedQty: true, consumedQty: true, releasedQty: true }
+    });
+    return Math.max(0, (held._sum.reservedQty || 0) - (held._sum.consumedQty || 0) - (held._sum.releasedQty || 0));
+  }
+
   /**
    * Creates an inventory reservation for a given FranchiseOrder, locking the specific FIFO layers.
    */
   static async reserveStock(
     tx: any,
     franchiseOrderId: string,
-    items: { productId: string, inventoryItemId: string, quantity: number }[],
+    // batchId: take this exact lot, not the oldest one.
+    items: { productId: string, inventoryItemId: string, quantity: number, batchId?: string }[],
     warehouseId?: string
   ) {
     // 1. Create the reservation header
@@ -28,6 +38,7 @@ export class InventoryReservationService {
       const warehouseFilter = warehouseId
         ? Prisma.sql`AND ("warehouseId" = ${warehouseId} OR "warehouseId" IS NULL)`
         : Prisma.sql``;
+      const lotFilter = item.batchId ? Prisma.sql`AND id = ${item.batchId}` : Prisma.sql``;
 
       // Lock eligible batches and calculate available quantity dynamically.
       // We lock the InventoryBatch row so concurrent reservations on the same batch serialize.
@@ -56,6 +67,7 @@ export class InventoryReservationService {
           )
           AND ("expDate" IS NULL OR "expDate" >= ${expiryCutoff()})
           ${warehouseFilter}
+          ${lotFilter}
         ORDER BY "mfgDate" ASC, "createdAt" ASC
         FOR UPDATE
       `);
@@ -82,7 +94,7 @@ export class InventoryReservationService {
         remaining -= allocateQty;
       }
 
-      if (remaining > 0.0001) {
+      if (remaining > 0.0001 && !item.batchId) {
         // Check if the item has unbatched stock in InventoryItem (e.g. from Opening Stock / initial balance)
         const invItem = await tx.inventoryItem.findUnique({
           where: { id: item.inventoryItemId }
