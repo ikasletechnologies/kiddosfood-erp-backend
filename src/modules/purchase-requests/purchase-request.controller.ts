@@ -1,4 +1,6 @@
 import { Request, Response } from 'express';
+import { IsolationUtil } from '../../utils/isolation.util';
+import { vendorScope } from '../procurement/purchase-scope';
 import { PurchaseRequestService } from './purchase-request.service';
 
 export class PurchaseRequestController {
@@ -9,7 +11,7 @@ export class PurchaseRequestController {
         department: req.query.department as string,
         search: req.query.search as string
       };
-      const requests = await PurchaseRequestService.getRequests(filters);
+      const requests = await PurchaseRequestService.getRequests(filters, await vendorScope((req as any).user, req.query.franchiseId));
       res.json(requests);
     } catch (e: any) {
       res.status(500).json({ error: e.message });
@@ -30,11 +32,12 @@ export class PurchaseRequestController {
     try {
       const pr = await PurchaseRequestService.createRequest({
         ...req.body,
+        franchiseId: await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body?.franchiseId),
         requestedBy: (req as any).user?.fullName || req.body.requestedBy
       });
       res.status(201).json(pr);
     } catch (e: any) {
-      res.status(400).json({ error: e.message });
+      res.status(e.statusCode || 400).json({ error: e.message });
     }
   }
 
@@ -44,7 +47,7 @@ export class PurchaseRequestController {
       const pr = await PurchaseRequestService.updateStatus(req.params.id, req.body.status, approvedBy);
       res.json(pr);
     } catch (e: any) {
-      res.status(400).json({ error: e.message });
+      res.status(e.statusCode || 400).json({ error: e.message });
     }
   }
 
@@ -53,7 +56,7 @@ export class PurchaseRequestController {
       await PurchaseRequestService.deleteRequest(req.params.id);
       res.json({ message: 'Deleted successfully' });
     } catch (e: any) {
-      res.status(400).json({ error: e.message });
+      res.status(e.statusCode || 400).json({ error: e.message });
     }
   }
 }

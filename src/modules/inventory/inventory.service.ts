@@ -718,7 +718,7 @@ export class InventoryService {
       const difference = data.newQuantity - computedStock;
       if (difference === 0) return { message: 'No change needed' };
       if (data.decreaseOnly && difference > 0) {
-        throw new AppError('A branch cannot add stock by adjustment. Stock comes from HQ: send a product request, or ask the Super Admin to correct this count.', 403);
+        throw new AppError('A branch cannot add stock by adjustment. Stock comes in by a goods receipt or from HQ (send a product request); ask the Super Admin to correct a wrong count.', 403);
       }
 
       await writeAuditLog(tx, {

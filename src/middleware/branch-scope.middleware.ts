@@ -33,6 +33,14 @@ const OWNERS: Record<string, (id: string) => Promise<Owner>> = {
   waste: id => prisma.wasteEntry.findUnique({ where: { id }, select: { franchiseId: true } }),
   expense: id => prisma.expense.findUnique({ where: { id }, select: { franchiseId: true } }),
   account: id => prisma.account.findUnique({ where: { id }, select: { franchiseId: true } }),
+  // Purchasing follows the vendor (see purchase-scope.ts).
+  vendor: id => prisma.vendor.findUnique({ where: { id }, select: { franchiseId: true } }),
+  purchaseOrder: async id => (await prisma.procurementOrder.findUnique({ where: { id }, select: { vendor: { select: { franchiseId: true } } } }))?.vendor ?? null,
+  goodsReceipt: async id => (await prisma.goodsReceipt.findUnique({ where: { id }, select: { procurementOrder: { select: { vendor: { select: { franchiseId: true } } } } } }))?.procurementOrder.vendor ?? null,
+  vendorBill: async id => (await prisma.vendorInvoice.findUnique({ where: { id }, select: { vendor: { select: { franchiseId: true } } } }))?.vendor ?? null,
+  purchaseReturn: async id => (await prisma.purchaseReturn.findUnique({ where: { id }, select: { vendor: { select: { franchiseId: true } } } }))?.vendor ?? null,
+  purchaseRequest: id => prisma.purchaseRequest.findUnique({ where: { id }, select: { franchiseId: true } }),
+  material: id => prisma.inventoryItem.findUnique({ where: { id }, select: { franchiseId: true } }),
   delivery: async id => (await prisma.delivery.findUnique({ where: { id }, select: { order: { select: { franchiseId: true } } } }))?.order ?? null,
   lead: async id => {
     const lead = await prisma.lead.findUnique({ where: { id }, select: { creatorId: true, assigneeId: true } });
@@ -92,7 +100,7 @@ export async function assertOwns(user: ActingUser, kind: keyof typeof OWNERS, id
   if (isSuperAdmin(user)) return;
   const owner = await OWNERS[kind](id);
   if (!owner) throw new AppError('Record not found.', 404);
-  await assertCanActOnFranchise(user, owner.franchiseId, kind === 'salesOrder' ? 'sales order' : String(kind));
+  await assertCanActOnFranchise(user, owner.franchiseId, String(kind).replace(/[A-Z]/g, c => ` ${c.toLowerCase()}`));
 }
 
 // ─── Route guards ───────────────────────────────────────────────────────────
@@ -129,6 +137,35 @@ export const ownParty = async (req: Request, res: Response, next: NextFunction) 
     next();
   } catch (error: any) {
     res.status(error.statusCode || 500).json({ error: error.statusCode === 404 ? 'Selected customer or dealer was not found.' : error.message });
+  }
+};
+
+const PURCHASE_REFS: Record<string, keyof typeof OWNERS> = {
+  vendorId: 'vendor', poId: 'purchaseOrder', purchaseOrderId: 'purchaseOrder', procurementOrderId: 'purchaseOrder', referenceId: 'purchaseOrder',
+  grnId: 'goodsReceipt', goodsReceiptId: 'goodsReceipt', vendorInvoiceId: 'vendorBill', accountId: 'account', warehouseId: 'warehouse',
+};
+
+/** Every vendor, order, receipt, bill, account and warehouse a branch names in a purchase must be its own. */
+export const ownPurchaseRefs = async (req: Request, res: Response, next: NextFunction) => {
+  const user = (req as any).user as ActingUser;
+  if (isSuperAdmin(user)) return next();
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const parts = [body, body.advancePayment, ...(Array.isArray(body.items) ? body.items : [])].filter(p => p && typeof p === 'object');
+    const seen = new Set<string>();
+    for (const part of parts) {
+      for (const [key, kind] of Object.entries(PURCHASE_REFS)) {
+        const id = part[key];
+        if (id === undefined || id === null || id === '' || seen.has(`${kind}:${id}`)) continue;
+        if (typeof id !== 'string') throw new AppError(`Invalid ${key}.`, 400);
+        seen.add(`${kind}:${id}`);
+        await assertOwns(user, kind, id);
+      }
+    }
+    if ('franchiseId' in body) body.franchiseId = user.franchiseId;
+    next();
+  } catch (error: any) {
+    res.status(error.statusCode || 500).json({ error: error.message });
   }
 };
 

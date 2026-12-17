@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { GRNService } from './grn.service';
 import { InspectionService } from './inspection.service';
+import { vendorScope } from '../procurement/purchase-scope';
 import { actorFromUser } from '../../lib/audit-log';
 
 // A concurrent insert of the same manual GRN number surfaces as Prisma P2002.
@@ -11,7 +12,7 @@ const grnErrorMessage = (e: any) => (isDuplicateGrnNumber(e) ? 'GRN number alrea
 export class GRNController {
   static async getAll(req: Request, res: Response) {
     try {
-      const data = await GRNService.getAll(req.query as any);
+      const data = await GRNService.getAll(req.query as any, await vendorScope((req as any).user, req.query.franchiseId));
       res.json(data);
     } catch (error: any) {
       res.status(500).json({ error: error.message });

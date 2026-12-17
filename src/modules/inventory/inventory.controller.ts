@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { assertBranchMayBuy, branchIdOf } from '../procurement/purchase-scope';
 import { InventoryService } from './inventory.service';
 import { IsolationUtil } from '../../utils/isolation.util';
 import { WarehouseService } from '../warehouse/warehouse.service';
@@ -50,16 +51,20 @@ export class InventoryController {
       const user = (req as any).user;
       const franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
       
+      if (await branchIdOf(franchiseId)) await assertBranchMayBuy(prisma, req.body || {});
+
       const item = await InventoryService.createItem({ ...req.body, franchiseId });
       res.status(201).json(item);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async stockIn(req: Request, res: Response) {
     try {
       const { itemId, quantity, unit, type, note } = req.body;
+      const target = typeof itemId === 'string' ? await prisma.inventoryItem.findUnique({ where: { id: itemId } }) : null;
+      if (await branchIdOf(target?.franchiseId)) await assertBranchMayBuy(prisma, target!);
       const result = await InventoryService.stockIn({
         itemId,
         quantity,
@@ -70,7 +75,7 @@ export class InventoryController {
       });
       res.json(result);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 

@@ -63,7 +63,7 @@ import FranchiseDocumentRoutes from './modules/franchise/franchise-document.rout
 import {documentJsonLimit} from './modules/franchise/franchise-document.validation';
 import bcrypt from 'bcryptjs';
 import prisma from './lib/prisma';
-import { fromBody, ownFranchiseOnly, ownParty, owns } from './middleware/branch-scope.middleware';
+import { fromBody, ownFranchiseOnly, ownParty, ownPurchaseRefs, owns } from './middleware/branch-scope.middleware';
 
 console.log('📦 BACKEND APP INITIALIZING...');
 
@@ -174,14 +174,14 @@ app.post('/api/inventory/reconciliation', authenticate, authorizeRole(['SUPER_AD
 app.get('/api/inventory/movements', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.getMovements);
 
 // Raw Materials (Phase 3 requested endpoints)
-app.get('/api/raw-materials', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.getAll);
-app.get('/api/raw-materials/:id/lots', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.getLots);
-app.get('/api/raw-materials/:id', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.getById);
-app.post('/api/raw-materials', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.create);
-app.patch('/api/raw-materials/:id', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.update);
-app.delete('/api/raw-materials/:id', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.delete);
-app.patch('/api/raw-materials/:id/deactivate', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.deactivate);
-app.patch('/api/raw-materials/:id/activate', authenticate, authorizeRole(['SUPER_ADMIN']), RawMaterialsController.activate);
+app.get('/api/raw-materials', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RawMaterialsController.getAll);
+app.get('/api/raw-materials/:id/lots', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('material'), RawMaterialsController.getLots);
+app.get('/api/raw-materials/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('material'), RawMaterialsController.getById);
+app.post('/api/raw-materials', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RawMaterialsController.create);
+app.patch('/api/raw-materials/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('material'), RawMaterialsController.update);
+app.delete('/api/raw-materials/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('material'), RawMaterialsController.delete);
+app.patch('/api/raw-materials/:id/deactivate', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('material'), RawMaterialsController.deactivate);
+app.patch('/api/raw-materials/:id/activate', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('material'), RawMaterialsController.activate);
 
 // POS & Orders - Multi-Step Strict POS Flow
 app.post('/api/orders', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderController.createOrder);
@@ -438,20 +438,20 @@ app.get('/api/analytics/daily-sales', authenticate, authorizeRole(['SUPER_ADMIN'
 app.get('/api/gst/verify/:gstin', authenticate, GstController.verify);
 
 // Procurement & Vendors
-app.get('/api/vendors', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getAllVendors);
-app.post('/api/vendors', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.createVendor);
-app.get('/api/vendors/summary', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getVendorSummary);
-app.get('/api/vendors/filter', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.filterVendors);
-app.get('/api/vendors/next-payment-number', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getNextPaymentNumber);
-app.get('/api/vendors/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getVendorById);
-app.patch('/api/vendors/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.updateVendor);
-app.delete('/api/vendors/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.deleteVendor);
-app.post('/api/vendors/link-material', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.linkMaterial);
-app.get('/api/vendors/:id/ledger', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getVendorLedger);
-app.get('/api/vendors/:id/returnable-materials', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.getVendorReturnableMaterials);
-app.get('/api/vendors/:id/aging', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getVendorAging);
-app.post('/api/vendors/:id/payment', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.recordPayment);
-app.post('/api/vendors/:id/adjustment', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.recordAdjustment);
+app.get('/api/vendors', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.getAllVendors);
+app.post('/api/vendors', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.createVendor);
+app.get('/api/vendors/summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.getVendorSummary);
+app.get('/api/vendors/filter', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.filterVendors);
+app.get('/api/vendors/next-payment-number', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.getNextPaymentNumber);
+app.get('/api/vendors/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.getVendorById);
+app.patch('/api/vendors/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.updateVendor);
+app.delete('/api/vendors/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.deleteVendor);
+app.post('/api/vendors/link-material', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor', fromBody('vendorId')), owns('material', fromBody('materialId')), ProcurementController.linkMaterial);
+app.get('/api/vendors/:id/ledger', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.getVendorLedger);
+app.get('/api/vendors/:id/returnable-materials', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.getVendorReturnableMaterials);
+app.get('/api/vendors/:id/aging', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.getVendorAging);
+app.post('/api/vendors/:id/payment', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ownPurchaseRefs, ProcurementController.recordPayment);
+app.post('/api/vendors/:id/adjustment', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.recordAdjustment);
 app.get('/api/suppliers', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getAllVendors); // Alias
 app.post('/api/suppliers', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.createVendor); // Alias
 
@@ -460,25 +460,25 @@ app.get('/api/procurement/orders/next-number', authenticate, authorizeRole(['SUP
 app.get('/api/procurement/orders/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getOne);
 app.post('/api/procurement/po', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.createPO);
 
-// Purchase Orders (HQ Only)
-app.get('/api/purchase-orders', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getPOs);
-app.get('/api/purchase-orders/next-number', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getNextPONumber);
-app.post('/api/purchase-orders', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.createPO);
-app.get('/api/purchase-orders/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getOne);
-app.patch('/api/purchase-orders/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.updatePO);
-app.patch('/api/purchase-orders/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.approvePO);
-app.patch('/api/purchase-orders/:id/advance', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.recordAdvance);
-app.patch('/api/purchase-orders/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.cancelPO);
+// Purchase Orders — each branch works with its own vendors and orders (purchase-scope.ts)
+app.get('/api/purchase-orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.getPOs);
+app.get('/api/purchase-orders/next-number', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProcurementController.getNextPONumber);
+app.post('/api/purchase-orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownPurchaseRefs, ProcurementController.createPO);
+app.get('/api/purchase-orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ProcurementController.getOne);
+app.patch('/api/purchase-orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ownPurchaseRefs, ProcurementController.updatePO);
+app.patch('/api/purchase-orders/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ProcurementController.approvePO);
+app.patch('/api/purchase-orders/:id/advance', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ownPurchaseRefs, ProcurementController.recordAdvance);
+app.patch('/api/purchase-orders/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ProcurementController.cancelPO);
 // Cancel the undelivered balance of a partially received PO (reason required).
-app.patch('/api/purchase-orders/:id/short-close', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.shortClosePO);
-app.delete('/api/purchase-orders/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.deletePO);
+app.patch('/api/purchase-orders/:id/short-close', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ProcurementController.shortClosePO);
+app.delete('/api/purchase-orders/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ProcurementController.deletePO);
 // PO-scoped goods receipt: one PO -> many GRNs, each GRN -> exactly one PO.
-app.get('/api/purchase-orders/:poId/summary', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.getPOSummary);
-app.get('/api/purchase-orders/:poId/pending-items', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.getPOPendingItems);
-app.get('/api/purchase-orders/:poId/grns', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.getPOGRNs);
-app.post('/api/purchase-orders/:poId/grns', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.receiveAgainstPO);
+app.get('/api/purchase-orders/:poId/summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder', req => req.params.poId), GRNController.getPOSummary);
+app.get('/api/purchase-orders/:poId/pending-items', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder', req => req.params.poId), GRNController.getPOPendingItems);
+app.get('/api/purchase-orders/:poId/grns', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder', req => req.params.poId), GRNController.getPOGRNs);
+app.post('/api/purchase-orders/:poId/grns', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder', req => req.params.poId), ownPurchaseRefs, GRNController.receiveAgainstPO);
 // Manual reconciliation: Pay this PO using existing vendor advance balance
-app.post('/api/purchase-orders/:id/apply-advance', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.applyAdvance);
+app.post('/api/purchase-orders/:id/apply-advance', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder'), ProcurementController.applyAdvance);
 // Legacy receive endpoint (kept for backward compat; prefer GRN flow)
 app.post('/api/purchase-orders/:id/receive', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.receiveGoods);
 
@@ -487,22 +487,22 @@ app.get('/api/grn', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN
 // Must be registered before /api/grn/:id, or Express would route this to
 // getById with id="generate-lot-number" instead.
 app.get('/api/grn/generate-lot-number', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.generateLotNumber);
-app.get('/api/grn/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.getById);
-app.get('/api/grn/po/:poId/remaining', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.getRemainingQuantities);
-app.post('/api/grn/from-po/:poId', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.createFromPO);
-app.patch('/api/grn/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.approve);
-app.patch('/api/grn/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.cancel);
+app.get('/api/grn/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('goodsReceipt'), GRNController.getById);
+app.get('/api/grn/po/:poId/remaining', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder', req => req.params.poId), GRNController.getRemainingQuantities);
+app.post('/api/grn/from-po/:poId', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseOrder', req => req.params.poId), ownPurchaseRefs, GRNController.createFromPO);
+app.patch('/api/grn/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('goodsReceipt'), GRNController.approve);
+app.patch('/api/grn/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('goodsReceipt'), GRNController.cancel);
 
 // QC Inspection (Enterprise Workflow)
 app.get('/api/qc/pending', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.getPendingInspections);
 app.post('/api/qc/inspect', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.recordInspection);
 
 // Vendor Invoices (3-way matching)
-app.get('/api/vendor-invoices', authenticate, authorizeRole(['SUPER_ADMIN']), VendorInvoiceController.getAll);
-app.post('/api/vendor-invoices', authenticate, authorizeRole(['SUPER_ADMIN']), VendorInvoiceController.create);
-app.post('/api/vendor-invoices/:id/match', authenticate, authorizeRole(['SUPER_ADMIN']), VendorInvoiceController.match);
-app.post('/api/vendor-invoices/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), VendorInvoiceController.approve);
-app.patch('/api/vendor-invoices/:id/status', authenticate, authorizeRole(['SUPER_ADMIN']), VendorInvoiceController.updateStatus);
+app.get('/api/vendor-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), VendorInvoiceController.getAll);
+app.post('/api/vendor-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownPurchaseRefs, VendorInvoiceController.create);
+app.post('/api/vendor-invoices/:id/match', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendorBill'), VendorInvoiceController.match);
+app.post('/api/vendor-invoices/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendorBill'), VendorInvoiceController.approve);
+app.patch('/api/vendor-invoices/:id/status', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendorBill'), VendorInvoiceController.updateStatus);
 
 // Franchise Management & Logistics
 // Franchise Warehouse Setup (must be before /:id routes)
@@ -774,21 +774,19 @@ app.get('/api/purchase/rfqs/:id', authenticate, authorizeRole(['SUPER_ADMIN']), 
 app.patch('/api/purchase/rfqs/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.updateRFQ);
 app.post('/api/purchase/rfqs/:id/convert-to-po', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.convertQuotationToPO);
 
-// Purchase returns act on HQ vendors' payables and HQ lots (vendors are
-// SUPER_ADMIN-only), so they are HQ-only too (audit C-04 / H-17). These were
-// FRANCHISE_ADMIN routes with no franchise scoping.
-app.get('/api/purchase/returns', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.getPurchaseReturns);
-app.post('/api/purchase/returns', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.createPurchaseReturn);
-app.patch('/api/purchase/returns/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.updatePurchaseReturn);
+// Purchase returns follow the vendor's branch, like every other purchase record.
+app.get('/api/purchase/returns', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), PurchaseController.getPurchaseReturns);
+app.post('/api/purchase/returns', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownPurchaseRefs, PurchaseController.createPurchaseReturn);
+app.patch('/api/purchase/returns/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseReturn'), PurchaseController.updatePurchaseReturn);
 
 app.post('/api/purchase/requisitions', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.createRequisition);
 
-// ─── Purchase Requests (HQ Internal) ───────────────────────────────────────────
-app.get('/api/purchase-requests', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseRequestController.getAll);
-app.get('/api/purchase-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseRequestController.getById);
-app.post('/api/purchase-requests', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseRequestController.create);
-app.patch('/api/purchase-requests/:id/status', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseRequestController.updateStatus);
-app.delete('/api/purchase-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseRequestController.deleteRequest);
+// ─── Purchase Requests ───────────────────────────────────────────
+app.get('/api/purchase-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), PurchaseRequestController.getAll);
+app.get('/api/purchase-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseRequest'), PurchaseRequestController.getById);
+app.post('/api/purchase-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownPurchaseRefs, PurchaseRequestController.create);
+app.patch('/api/purchase-requests/:id/status', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseRequest'), PurchaseRequestController.updateStatus);
+app.delete('/api/purchase-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('purchaseRequest'), PurchaseRequestController.deleteRequest);
 // ─── Franchise Orders (Phase 7) ───────────────────────────────────────────────
 app.get('/api/franchise-orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseOrderController.getAll);
 app.post('/api/franchise-orders', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseOrderController.create);
@@ -806,7 +804,7 @@ app.get('/api/franchise-orders/:id/invoice', authenticate, authorizeRole(['SUPER
 });
 
 // ─── Vendor Ledger Balance ─────────────────────────────────────────────────────
-app.get('/api/vendors/:id/balance', authenticate, authorizeRole(['SUPER_ADMIN']), async (req, res) => {
+app.get('/api/vendors/:id/balance', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), async (req, res) => {
   try {
     const balance = await GSTInvoiceService.getVendorBalance(req.params.id);
     res.json(balance);

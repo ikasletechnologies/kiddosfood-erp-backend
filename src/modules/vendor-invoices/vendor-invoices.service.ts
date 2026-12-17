@@ -1,6 +1,8 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { splitGstAmount, resolveSellerState } from '../../utils/gst-tax.util';
+import { assertBranchMayBuy, VendorScope } from '../procurement/purchase-scope';
+import { AppError } from '../../middleware/error.middleware';
 import { purchaseLineTax } from '../procurement/purchase-tax';
 
 
@@ -102,9 +104,10 @@ export class VendorInvoiceService {
     };
   }
 
-  static async getAll(params: { vendorId?: string; status?: string } = {}) {
+  static async getAll(params: { vendorId?: string; status?: string } = {}, scope: VendorScope = {}) {
     const invoices = await prisma.vendorInvoice.findMany({
       where: {
+        vendor: scope,
         ...(params.vendorId ? { vendorId: params.vendorId } : {}),
         ...(params.status ? { status: params.status as any } : {})
       },
@@ -156,11 +159,22 @@ export class VendorInvoiceService {
       let commercials: { subtotal: number; cgst: number; sgst: number; igst: number; taxAmount: number; discountAmount: number; freightCost: number; amount: number; warehouseId: string | null } | null = null;
 
       if (!actualPoId) {
+        const owner = await tx.vendor.findUnique({ where: { id: data.vendorId }, select: { franchiseId: true } });
+        if (!owner) throw new AppError('Vendor not found.', 404);
+        if (owner.franchiseId) {
+          for (const line of data.items || []) {
+            const listed = line?.inventoryItemId || line?.materialId;
+            const item = typeof listed === 'string' ? await tx.inventoryItem.findUnique({ where: { id: listed } }) : null;
+            if (line?.productId || line?.isBulk) await assertBranchMayBuy(tx, { category: 'FINISHED_GOOD' });
+            await assertBranchMayBuy(tx, item || { name: line?.itemName || line?.name || line?.description, sku: line?.sku });
+          }
+        }
         // Auto-generate a Direct Purchase Order — nothing to derive tax from
         // beyond what the caller sent, since there's no PO/GRN backing it.
         const directPo = await tx.procurementOrder.create({
           data: {
             vendorId: data.vendorId,
+            franchiseId: owner.franchiseId,
             status: 'RECEIVED', // Direct purchase is already received
             totalAmount: data.amount,
             discountAmount: data.discountAmount || 0,
@@ -192,7 +206,7 @@ export class VendorInvoiceService {
         } else if (data.taxAmount) {
           const [vendor, sellerState] = await Promise.all([
             tx.vendor.findUnique({ where: { id: data.vendorId }, select: { state: true } }),
-            resolveSellerState(null)
+            resolveSellerState(owner.franchiseId)
           ]);
           const split = splitGstAmount(data.taxAmount, vendor?.state, sellerState);
           commercials = {

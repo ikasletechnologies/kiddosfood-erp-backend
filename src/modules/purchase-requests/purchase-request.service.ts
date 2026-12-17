@@ -1,8 +1,10 @@
 import prisma from '../../lib/prisma';
+import { AppError } from '../../middleware/error.middleware';
+import { branchIdOf, branchMaterial, VendorScope } from '../procurement/purchase-scope';
 
 export class PurchaseRequestService {
-  static async getRequests(filters: { status?: string; search?: string; department?: string }) {
-    const where: any = {};
+  static async getRequests(filters: { status?: string; search?: string; department?: string }, scope: VendorScope = {}) {
+    const where: any = { ...scope };
     if (filters.status) where.status = filters.status;
     if (filters.department) where.department = filters.department;
     if (filters.search) {
@@ -14,7 +16,7 @@ export class PurchaseRequestService {
 
     return prisma.purchaseRequest.findMany({
       where,
-      include: { items: { include: { inventoryItem: true } } },
+      include: { franchise: { select: { id: true, name: true } }, items: { include: { inventoryItem: true } } },
       orderBy: { createdAt: 'desc' }
     });
   }
@@ -30,21 +32,34 @@ export class PurchaseRequestService {
     department?: string;
     requestedBy?: string;
     notes?: string;
+    /** Branch raising it; empty = HQ. */
+    franchiseId?: string | null;
     items: Array<{ inventoryItemId: string; quantity: number; unit?: string; notes?: string }>;
   }) {
-    const count = await prisma.purchaseRequest.count();
-    const year = new Date().getFullYear();
-    const prNumber = `PR-${year}-${(count + 1).toString().padStart(4, '0')}`;
+    if (!Array.isArray(data.items) || !data.items.length) throw new AppError('Add at least one material.', 400);
+    const branchId = await branchIdOf(data.franchiseId);
+    const items: typeof data.items = [];
+    for (const line of data.items) {
+      const item = await prisma.inventoryItem.findUnique({ where: { id: line.inventoryItemId } });
+      if (!item) throw new AppError('A material on this request is no longer in inventory.', 400);
+      if (!branchId && await branchIdOf(item.franchiseId)) throw new AppError(`"${item.name}" belongs to a branch.`, 400);
+      items.push({ ...line, inventoryItemId: branchId ? (await branchMaterial(prisma, branchId, item)).id : item.id });
+    }
+
+    const prefix = `PR-${new Date().getFullYear()}-`;
+    const last = await prisma.purchaseRequest.findFirst({ where: { prNumber: { startsWith: prefix } }, orderBy: { prNumber: 'desc' }, select: { prNumber: true } });
+    const prNumber = `${prefix}${((parseInt(last?.prNumber.slice(prefix.length) || '0', 10) || 0) + 1).toString().padStart(4, '0')}`;
 
     return prisma.purchaseRequest.create({
       data: {
         prNumber,
+        franchiseId: branchId,
         department: data.department,
         requestedBy: data.requestedBy,
         notes: data.notes,
         status: 'PENDING_APPROVAL',
         items: {
-          create: data.items.map(item => ({
+          create: items.map(item => ({
             inventoryItemId: item.inventoryItemId,
             quantity: item.quantity,
             unit: item.unit,

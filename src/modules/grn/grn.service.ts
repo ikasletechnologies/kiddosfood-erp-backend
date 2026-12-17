@@ -5,6 +5,7 @@ import { InventoryService } from '../inventory/inventory.service';
 import { ProcurementService } from '../procurement/procurement.service';
 import { VendorInvoiceService } from '../vendor-invoices/vendor-invoices.service';
 import { PurchaseService } from '../purchase/purchase.service';
+import { assertBranchMayBuy, VendorScope } from '../procurement/purchase-scope';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { resolveSellerState } from '../../utils/gst-tax.util';
@@ -106,7 +107,7 @@ export class GRNService {
     return `LOT-${ymd}-${String(nextVal).padStart(5, '0')}`;
   }
 
-  static async getAll(params: { poId?: string; status?: string; startDate?: string; endDate?: string; fromDate?: string; toDate?: string } = {}) {
+  static async getAll(params: { poId?: string; status?: string; startDate?: string; endDate?: string; fromDate?: string; toDate?: string } = {}, scope: VendorScope = {}) {
     const from = params.fromDate || params.startDate;
     const to = params.toDate || params.endDate;
     const dateFilter: any = {};
@@ -121,6 +122,7 @@ export class GRNService {
     }
     return prisma.goodsReceipt.findMany({
       where: {
+        procurementOrder: { vendor: scope },
         ...(params.poId ? { poId: params.poId } : {}),
         ...(params.status ? { status: params.status as any } : {}),
         ...dateFilter
@@ -272,8 +274,9 @@ export class GRNService {
    * Authoritative backend scope validation for GRN warehouse assignments.
    * Ensures HQ users cannot receive goods into Franchise warehouses, and
    * Franchise users can only receive goods into their own assigned franchise warehouse.
+   * A branch's own order goes into that branch's warehouse, whoever posts it.
    */
-  private static async validateWarehouseScope(tx: any, warehouseId: string, user?: any): Promise<void> {
+  private static async validateWarehouseScope(tx: any, warehouseId: string, user?: any, branchId?: string | null): Promise<void> {
     if (!warehouseId) return;
 
     const warehouse = await tx.warehouse.findUnique({
@@ -289,6 +292,13 @@ export class GRNService {
 
     if (warehouse.status !== 'ACTIVE') {
       throw new Error(`Warehouse "${warehouse.name}" is inactive`);
+    }
+
+    if (branchId) {
+      if (!(warehouse.primaryForFranchises || []).some((f: any) => f.id === branchId)) {
+        throw new AppError(`Goods on a branch's purchase order must be received into that branch's own warehouse, not "${warehouse.name}".`, 400);
+      }
+      return;
     }
 
     if (!user) return; // Defensive fallback if call has no user payload
@@ -311,6 +321,20 @@ export class GRNService {
         throw new Error(`Franchise users cannot receive goods into warehouse "${warehouse.name}". You can only receive goods into your own assigned franchise warehouse.`);
       }
     }
+  }
+
+  /** The branch whose own order this is (its vendor's branch); null for HQ's. */
+  private static async branchOfOrder(tx: any, poId: string): Promise<{ id: string; warehouseId: string | null } | null> {
+    const po = await tx.procurementOrder.findUnique({ where: { id: poId }, select: { vendor: { select: { franchise: { select: { id: true, primaryWarehouseId: true } } } } } });
+    const branch = po?.vendor?.franchise;
+    return branch ? { id: branch.id, warehouseId: branch.primaryWarehouseId } : null;
+  }
+
+  /** Goods bought by a branch enter only its own stock, and are never finished products. */
+  private static async assertBranchReceipt(tx: any, branchId: string, inventoryItemId?: string | null) {
+    const item = inventoryItemId ? await tx.inventoryItem.findUnique({ where: { id: inventoryItemId } }) : null;
+    if (!item || item.franchiseId !== branchId) throw new AppError('This order line is not linked to the branch\'s own stock item. Edit the purchase order and select the material again.', 400);
+    await assertBranchMayBuy(tx, item);
   }
 
   /** Next GRN number GRN-YYYY-NNNNN from the atomic GRN_<year> sequence. */
@@ -377,7 +401,9 @@ export class GRNService {
     const post = opts.post !== false;
     if (post) {
       const role = String(opts.user?.role?.name || opts.user?.role || '').toUpperCase();
-      if (opts.user && role !== 'SUPER_ADMIN') throw new AppError('Only a Super Admin can post a GRN. Save it as a draft instead.', 403);
+      // A branch posts the receipts of its own orders; HQ's are posted by a Super Admin.
+      const ownOrder = opts.user?.franchiseId && await prisma.procurementOrder.count({ where: { id: poId, vendor: { franchiseId: opts.user.franchiseId } } });
+      if (opts.user && role !== 'SUPER_ADMIN' && !ownOrder) throw new AppError('Only a Super Admin can post a GRN. Save it as a draft instead.', 403);
     }
     // Duplicate submission (double click, network retry): the same key
     // returns the GRN already created - no second GRN, stock or return.
@@ -478,6 +504,7 @@ export class GRNService {
       if (isNaN(receivedAt.getTime())) throw new AppError('Invalid received date.', 400);
     }
 
+    const branch = await this.branchOfOrder(tx, poId);
     const lineById = new Map<string, any>(fulfilment.lines.map(l => [l.poItemId, l]));
     const seenLines = new Set<string>();
     const itemsData: any[] = [];
@@ -558,9 +585,11 @@ export class GRNService {
 
       purchaseLineTax(po.poItems, poItem.inventoryItemId, poItem.itemName || 'GRN line');
 
-      if (item.warehouseId) {
-        await this.validateWarehouseScope(tx, item.warehouseId, data.user);
+      const warehouseId = item.warehouseId || (branch ? po.warehouseId || branch.warehouseId : undefined);
+      if (warehouseId) {
+        await this.validateWarehouseScope(tx, warehouseId, data.user, branch?.id);
       }
+      if (branch) await this.assertBranchReceipt(tx, branch.id, poItem.inventoryItemId);
 
       const poPrice = Number(poItem.price ?? 0);
       const price = Number(item.price ?? poPrice);
@@ -622,7 +651,7 @@ export class GRNService {
         mfgDate,
         expDate,
         lotNumber: assignedLotNumber,
-        warehouseId: item.warehouseId,
+        warehouseId,
         binId: item.binId,
         receiptType,
         rejectionReason: rejected > EPS ? rejectionReason : null,
@@ -775,14 +804,16 @@ export class GRNService {
       // approval is the actual financial trigger (posts VendorLedger via
       // the auto-generated bill below), so re-validate against whatever is
       // actually persisted rather than trusting it was never bypassed.
-            for (const item of grn.items) {
+      const branch = await this.branchOfOrder(tx, grn.poId);
+      for (const item of grn.items) {
+        if (branch) await this.assertBranchReceipt(tx, branch.id, item.materialId);
         if (item.price < 0) throw new Error(`Item ${item.materialId} has an invalid negative price`);
         if (item.priceOverridden && !(item.priceOverrideReason || '').trim()) {
           throw new Error(`Item ${item.materialId} has a price override with no reason recorded - cannot approve`);
         }
         if (item.acceptedQty > 0) {
           if (item.warehouseId) {
-            await this.validateWarehouseScope(tx, item.warehouseId, user);
+            await this.validateWarehouseScope(tx, item.warehouseId, user, branch?.id);
           }
           const batchNo = (item.lotNumber || item.vendorBatchNo || '').trim();
           if (!batchNo) {

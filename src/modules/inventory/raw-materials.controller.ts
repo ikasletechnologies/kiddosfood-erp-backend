@@ -4,6 +4,9 @@ import { InventoryService } from './inventory.service';
 import { PurchaseLotsService } from './purchase-lots.service';
 import prisma from '../../lib/prisma';
 import { FranchiseService } from '../franchise/franchise.service';
+import { AppError } from '../../middleware/error.middleware';
+import { isSuperAdmin } from '../../utils/ownership.util';
+import { assertBranchMayBuy, branchIdOf } from '../procurement/purchase-scope';
 
 
 /**
@@ -11,7 +14,20 @@ import { FranchiseService } from '../franchise/franchise.service';
  * Maps to InventoryItem model in Prisma
  */
 
+const BRANCH_EDITABLE = ['name', 'sku', 'category', 'unit', 'minimumStock', 'gstRate', 'hsnCode', 'isActive'];
+
 export class RawMaterialsController {
+  /**
+   * The branch owning an item about to be changed; null for HQ's. A branch
+   * changes only materials it buys: the finished products it holds are HQ's.
+   */
+  private static async branchMaterialId(id: string, user: any): Promise<string | null> {
+    const item = await prisma.inventoryItem.findUnique({ where: { id }, select: { franchiseId: true, category: true } });
+    if (!isSuperAdmin(user) && item && !['RAW_MATERIAL', 'PACKAGING'].includes(item.category)) {
+      throw new AppError('Finished products are managed by HQ.', 403);
+    }
+    return branchIdOf(item?.franchiseId);
+  }
 
   
   static async getActiveFranchiseId(requestedId?: string): Promise<string> {
@@ -41,7 +57,9 @@ export class RawMaterialsController {
     try {
       const user = (req as any).user;
       const franchiseFilter = DataIsolator.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId ?? (req.query.franchiseId as string | undefined);
+      // HQ sees its own items; one branch (?franchiseId=<id>) or every branch (?franchiseId=all) on request.
+      const asked = req.query.franchiseId as string | undefined;
+      const franchiseId = franchiseFilter.franchiseId ?? (asked === 'all' ? undefined : asked || (await FranchiseService.getHqFranchiseOrNull())?.id);
       const includeInactive = req.query.includeInactive === 'true';
       // Callers picking a material to buy or to use as a recipe ingredient
       // (Purchase Orders, GRN's "Add Material", Recipe builder) pass this to
@@ -94,6 +112,9 @@ export class RawMaterialsController {
 
       console.log(`[RawMaterials] Creating global/franchise item (franchise: ${franchiseId || 'GLOBAL'})`);
 
+      const branchId = await branchIdOf(franchiseId);
+      if (branchId) await assertBranchMayBuy(prisma, { name: req.body.name, sku: req.body.sku, category: req.body.category });
+
       let sku = req.body.sku || ('RM-' + Math.random().toString(36).substring(7).toUpperCase());
       
       // Ensure SKU is unique globally across item masters
@@ -109,7 +130,8 @@ export class RawMaterialsController {
         category: req.body.category || 'RAW_MATERIAL',
         franchiseId: franchiseId,
         minimumStock: req.body.minimumStock,
-        initialStock: req.body.initialStock,
+        // A branch's stock comes in by a goods receipt or HQ's transfer, not by typing it here.
+        initialStock: branchId ? undefined : req.body.initialStock,
         hsnCode: req.body.hsnCode,
         gstRate: req.body.gstRate,
         costPrice: req.body.costPrice,
@@ -123,7 +145,7 @@ export class RawMaterialsController {
       res.status(201).json(item);
     } catch (error: any) {
       console.error('[Procurement] Create Item Error:', error);
-      res.status(400).json({ 
+      res.status((error as any).statusCode || 400).json({ 
         error: error.message,
         details: error.code // Prisma error codes are helpful
       });
@@ -133,40 +155,49 @@ export class RawMaterialsController {
   static async update(req: Request, res: Response) {
     try {
       const user = (req as any).user;
+      const branchId = await RawMaterialsController.branchMaterialId(req.params.id, user);
+      const { franchiseId: _owner, ...changes } = req.body || {};
+      if (branchId) {
+        await assertBranchMayBuy(prisma, { name: changes.name, sku: changes.sku, category: changes.category });
+        for (const key of Object.keys(changes)) if (!BRANCH_EDITABLE.includes(key)) delete changes[key];
+      }
       const item = await InventoryService.updateItem(req.params.id, {
-        ...req.body,
+        ...changes,
         userId: user?.userId
       });
       res.json(item);
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      res.status((error as any).statusCode || 400).json({ error: (error as Error).message });
     }
   }
 
   static async delete(req: Request, res: Response) {
     try {
+      await RawMaterialsController.branchMaterialId(req.params.id, (req as any).user);
       await InventoryService.deleteItem(req.params.id);
       res.json({ message: 'Raw material deleted' });
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status((error as any).statusCode || 400).json({ error: error.message });
     }
   }
 
   static async deactivate(req: Request, res: Response) {
     try {
+      await RawMaterialsController.branchMaterialId(req.params.id, (req as any).user);
       await InventoryService.deactivateItem(req.params.id);
       res.json({ message: 'Material marked as inactive' });
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status((error as any).statusCode || 400).json({ error: error.message });
     }
   }
 
   static async activate(req: Request, res: Response) {
     try {
+      await RawMaterialsController.branchMaterialId(req.params.id, (req as any).user);
       await InventoryService.activateItem(req.params.id);
       res.json({ message: 'Material reactivated' });
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status((error as any).statusCode || 400).json({ error: error.message });
     }
   }
 

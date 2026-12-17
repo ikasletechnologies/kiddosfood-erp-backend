@@ -172,6 +172,8 @@ model Franchise {
   address            String?
   pincode            String?
   accounts           Account[]
+  vendors            Vendor[]
+  purchaseRequests   PurchaseRequest[]
   activityLogs       ActivityLog[]
   businessPartners   BusinessPartner[]
   cartons            Carton[]
@@ -373,6 +375,9 @@ model Vendor {
   vendorCode             String?            @unique
   paymentReminderEnabled Boolean            @default(false)
   paymentReminderDays    Int                @default(1)
+  // Branch that owns this vendor; null = HQ.
+  franchiseId            String?
+  franchise              Franchise?         @relation(fields: [franchiseId], references: [id], onDelete: Restrict)
   items                  InventoryItem[]
   inventoryBatches       InventoryBatch[]
   orders                 ProcurementOrder[]
@@ -383,6 +388,8 @@ model Vendor {
   vendorQuotations       VendorQuotation[]
   productBatches         ProductBatch[]
   goodsReceipts          GoodsReceipt[]
+
+  @@index([franchiseId])
 }
 
 model VendorLedger {
@@ -588,7 +595,7 @@ model VendorInvoice {
   vendorId         String
   poId             String
   grnId            String?
-  invoiceNumber    String           @unique
+  invoiceNumber    String
   amount           Float
   status           InvoiceStatus    @default(PENDING)
   createdAt        DateTime         @default(now())
@@ -614,6 +621,8 @@ model VendorInvoice {
   vendor           Vendor           @relation(fields: [vendorId], references: [id])
   warehouse        Warehouse?       @relation(fields: [warehouseId], references: [id])
   ledgerEntries    VendorLedger[]
+
+  @@unique([vendorId, invoiceNumber])
 }
 
 model Product {
@@ -2053,6 +2062,11 @@ model PurchaseRequest {
   updatedAt   DateTime              @updatedAt
   items       PurchaseRequestItem[]
   rfqs        RequestForQuotation[]
+  // Branch that raised it; null = HQ.
+  franchiseId String?
+  franchise   Franchise?            @relation(fields: [franchiseId], references: [id], onDelete: Restrict)
+
+  @@index([franchiseId])
 }
 
 model PurchaseRequestItem {

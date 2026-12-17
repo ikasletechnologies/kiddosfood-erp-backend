@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { actorFromUser } from '../../lib/audit-log';
+import { vendorScope } from '../procurement/purchase-scope';
 import { PurchaseService } from './purchase.service';
 
 export class PurchaseController {
@@ -74,7 +75,7 @@ export class PurchaseController {
         search: req.query.search as string,
         procurementOrderId: req.query.procurementOrderId as string,
         id: req.query.id as string
-      });
+      }, await vendorScope((req as any).user, req.query.franchiseId));
       res.json(returns);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });

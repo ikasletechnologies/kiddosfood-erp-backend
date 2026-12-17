@@ -10,6 +10,7 @@ import { AccountService } from '../finance/account.service';
 import { computeGstFromRate, resolveSellerState } from '../../utils/gst-tax.util';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
+import { assertBranchMayBuy, assertSameBooks, branchIdOf, branchMaterial, FINISHED_GOODS_FROM_HQ, VendorScope } from './purchase-scope';
 import { assertAdvanceMatchesTerms, normalizeAdvancePayment, normalizePaymentTerms } from './po-payment-terms';
 
 /** Statuses in which a PO has had no receipt/billing effect and may be cancelled (audit C-05). */
@@ -43,7 +44,10 @@ export class ProcurementService {
     category?: string;
     paymentTerms?: any;
     status?: any;
+    /** Branch that owns the vendor; empty = HQ. */
+    franchiseId?: string | null;
   }) {
+    const branchId = await branchIdOf(data.franchiseId);
     // 1. Name Validation (Relaxed)
     if (!data.name || !/^[A-Za-z0-9\s&.,\-()]+$/.test(data.name)) {
       throw new Error("Vendor Name is required and must only contain alphanumeric characters, spaces, and the following symbols: & . , - ( )");
@@ -84,6 +88,7 @@ export class ProcurementService {
         const vendor = await tx.vendor.create({
           data: {
             vendorCode,
+            franchiseId: branchId,
             name: data.name,
             contact: data.contact,
             email: data.email || null,
@@ -290,9 +295,11 @@ export class ProcurementService {
       .filter(m => m.availableQty > 0);
   }
 
-  static async getVendors() {
+  static async getVendors(scope: VendorScope = {}) {
     const vendors = await prisma.vendor.findMany({
+      where: scope,
       include: {
+        franchise: { select: { id: true, name: true } },
         _count: { select: { orders: true } },
         suppliedMaterials: { include: { material: true } },
         ledgerEntries: { select: { type: true, amount: true, referenceType: true } },
@@ -393,6 +400,7 @@ export class ProcurementService {
     const vendor = await prisma.vendor.findUnique({
       where: { id },
       include: { 
+        franchise: { select: { id: true, name: true } },
         orders: { 
           include: {
             poItems: { include: { inventoryItem: true } },
@@ -729,7 +737,7 @@ export class ProcurementService {
       seenLineKeys.add(identity);
     });
     const [vendor, sellerState] = await Promise.all([
-      prisma.vendor.findUnique({ where: { id: data.vendorId }, select: { id: true, name: true, state: true, status: true } }),
+      prisma.vendor.findUnique({ where: { id: data.vendorId }, select: { id: true, name: true, state: true, status: true, franchiseId: true } }),
       resolveSellerState(data.franchiseId)
     ]);
 
@@ -739,6 +747,8 @@ export class ProcurementService {
     if (vendor.status !== 'ACTIVE') {
       throw new Error('This vendor is blocked and cannot be used for Purchase Orders.');
     }
+    const branchId = vendor.franchiseId;
+    await assertSameBooks(prisma, vendor.id, { franchiseId: data.franchiseId || branchId, warehouseId: data.warehouseId });
 
     const now = new Date();
     validatePurchaseDate(data.purchaseDate, purchaseBusinessDate(now));
@@ -746,12 +756,15 @@ export class ProcurementService {
     const purchaseType = (data.purchaseType as string) || 'RAW_MATERIAL';
     const isFinishedGoodsPO = purchaseType === 'FINISHED_GOOD' || purchaseType === 'FINISHED_GOODS';
     const isRawMaterialPO = purchaseType === 'RAW_MATERIAL';
+    if (branchId && isFinishedGoodsPO) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
 
     const poItemsData = await Promise.all(data.items.map(async (rawItem, itemIndex) => {
       let item = { ...rawItem };
       let inventoryItem = item.inventoryItemId
         ? await prisma.inventoryItem.findUnique({ where: { id: item.inventoryItemId } })
         : null;
+
+      if (branchId && (item.productId || item.isBulk)) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
 
       // If item was selected by Product ID (e.g. bulk catalog product or uncatalogued FG variant)
       if (!inventoryItem && item.productId) {
@@ -762,7 +775,7 @@ export class ProcurementService {
             const bulkSku = baseCode.toUpperCase().endsWith('-BULK') ? baseCode.toUpperCase() : `${baseCode.toUpperCase()}-BULK`;
             const bulkName = prod.name.endsWith(' - Bulk') ? prod.name : `${prod.name} - Bulk`;
             inventoryItem = await prisma.inventoryItem.findFirst({
-              where: { OR: [{ sku: bulkSku }, { name: bulkName }] }
+              where: { franchiseId: null, OR: [{ sku: bulkSku }, { name: bulkName }] }
             });
             if (!inventoryItem) {
               inventoryItem = await prisma.inventoryItem.create({
@@ -778,7 +791,7 @@ export class ProcurementService {
             }
           } else {
             inventoryItem = await prisma.inventoryItem.findFirst({
-              where: { OR: [{ sku: prod.sku || undefined }, { name: prod.name }] }
+              where: { franchiseId: null, OR: [{ sku: prod.sku || undefined }, { name: prod.name }] }
             });
             if (!inventoryItem) {
               inventoryItem = await prisma.inventoryItem.create({
@@ -802,6 +815,7 @@ export class ProcurementService {
       if (!inventoryItem) {
         throw new Error(`Item ${itemIndex + 1} is no longer available in inventory. Remove it and select the material again before saving the purchase order.`);
       }
+      inventoryItem = await ProcurementService.ownStockItem(prisma, branchId, inventoryItem);
 
       // Check category compatibility with PO purchaseType:
       if (isRawMaterialPO && inventoryItem?.category === 'FINISHED_GOOD') {
@@ -855,6 +869,8 @@ export class ProcurementService {
         total: subtotal + split.taxAmount
       };
     }));
+
+    ProcurementService.assertDistinctLines(poItemsData);
 
     const totalSubtotal = poItemsData.reduce((acc, item) => acc + item.subtotal, 0);
     const totalCGST = poItemsData.reduce((acc, item) => acc + item.cgst, 0);
@@ -927,7 +943,7 @@ export class ProcurementService {
           poNumber,
           createdAt: now,
           vendorId: data.vendorId,
-          franchiseId: data.franchiseId || null,
+          franchiseId: data.franchiseId || branchId,
           warehouseId: data.warehouseId || null,
           purchaseType: (data.purchaseType as any) || 'RAW_MATERIAL',
           subtotal: totalSubtotal,
@@ -1030,7 +1046,7 @@ export class ProcurementService {
       // written to the ledger to know the credit is spoken for.
 
       // TRANSACTION SAFETY: Material linking must be inside the transaction
-      for (const item of data.items) {
+      for (const item of poItemsData) {
         await tx.vendorMaterial.upsert({
           where: { vendorId_materialId: { vendorId: data.vendorId, materialId: item.inventoryItemId } },
           update: { price: item.price, lastUpdated: new Date() },
@@ -1109,7 +1125,13 @@ export class ProcurementService {
         }
         updateData.vendorId = data.vendorId;
       }
-      if (data.franchiseId !== undefined) updateData.franchiseId = data.franchiseId || null;
+      // The order stays with the branch it was raised for: the vendor and the
+      // warehouse it is moved to must both be that branch's.
+      const orderVendor = await tx.vendor.findUnique({ where: { id: po.vendorId }, select: { franchiseId: true } });
+      const branchId = orderVendor?.franchiseId ?? null;
+      await assertSameBooks(tx, data.vendorId || po.vendorId, { franchiseId: branchId, warehouseId: data.warehouseId });
+      if (data.franchiseId !== undefined) await assertSameBooks(tx, po.vendorId, { franchiseId: data.franchiseId || null });
+      if (branchId && ['FINISHED_GOOD', 'FINISHED_GOODS'].includes(String(data.purchaseType || ''))) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
       if (data.warehouseId !== undefined) updateData.warehouseId = data.warehouseId || null;
       if (data.purchaseType !== undefined) updateData.purchaseType = data.purchaseType;
       if (data.expectedDeliveryDate !== undefined) {
@@ -1127,7 +1149,7 @@ export class ProcurementService {
       if (data.items && data.items.length > 0) {
         const [vendorForTax, sellerState] = await Promise.all([
           tx.vendor.findUnique({ where: { id: data.vendorId || po.vendorId }, select: { state: true } }),
-          resolveSellerState(data.franchiseId !== undefined ? data.franchiseId : po.franchiseId)
+          resolveSellerState(po.franchiseId || branchId)
         ]);
 
         const purchaseType = (data.purchaseType as string) || (po.purchaseType as string) || 'RAW_MATERIAL';
@@ -1140,6 +1162,7 @@ export class ProcurementService {
             ? await tx.inventoryItem.findUnique({ where: { id: item.inventoryItemId } })
             : null;
 
+          if (branchId && (item.productId || item.isBulk)) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
           if (!inventoryItem && item.productId) {
             const prod = await tx.product.findUnique({ where: { id: item.productId } });
             if (prod) {
@@ -1148,7 +1171,7 @@ export class ProcurementService {
                 const bulkSku = baseCode.toUpperCase().endsWith('-BULK') ? baseCode.toUpperCase() : `${baseCode.toUpperCase()}-BULK`;
                 const bulkName = prod.name.endsWith(' - Bulk') ? prod.name : `${prod.name} - Bulk`;
                 inventoryItem = await tx.inventoryItem.findFirst({
-                  where: { OR: [{ sku: bulkSku }, { name: bulkName }] }
+                  where: { franchiseId: null, OR: [{ sku: bulkSku }, { name: bulkName }] }
                 });
                 if (!inventoryItem) {
                   inventoryItem = await tx.inventoryItem.create({
@@ -1164,7 +1187,7 @@ export class ProcurementService {
                 }
               } else {
                 inventoryItem = await tx.inventoryItem.findFirst({
-                  where: { OR: [{ sku: prod.sku || undefined }, { name: prod.name }] }
+                  where: { franchiseId: null, OR: [{ sku: prod.sku || undefined }, { name: prod.name }] }
                 });
                 if (!inventoryItem) {
                   inventoryItem = await tx.inventoryItem.create({
@@ -1182,6 +1205,9 @@ export class ProcurementService {
               item.inventoryItemId = inventoryItem.id;
             }
           }
+
+          if (!inventoryItem) throw new AppError('An item on this order is no longer in inventory. Remove it and select the material again.', 400);
+          inventoryItem = await ProcurementService.ownStockItem(tx, branchId, inventoryItem);
 
           if (isRawMaterialPO && inventoryItem?.category === 'FINISHED_GOOD') {
             throw new Error(`"${inventoryItem.name}" is a Finished Good and cannot be purchased on a Raw Material PO — select Finished Goods purchase type.`);
@@ -1221,6 +1247,7 @@ export class ProcurementService {
           };
         }));
 
+        ProcurementService.assertDistinctLines(poItemsData);
         const totalSubtotal = poItemsData.reduce((acc, item) => acc + item.subtotal, 0);
         const totalCGST = poItemsData.reduce((acc, item) => acc + item.cgst, 0);
         const totalSGST = poItemsData.reduce((acc, item) => acc + item.sgst, 0);
@@ -1255,7 +1282,7 @@ export class ProcurementService {
 
         // Item price changes should be reflected in the vendor's price list too,
         // same as at PO creation time.
-        for (const item of data.items) {
+        for (const item of poItemsData) {
           await tx.vendorMaterial.upsert({
             where: { vendorId_materialId: { vendorId: data.vendorId || po.vendorId, materialId: item.inventoryItemId } },
             update: { price: item.price, lastUpdated: new Date() },
@@ -1291,7 +1318,29 @@ export class ProcurementService {
     });
   }
 
+  /** The stock record an order line posts to: always the same branch's as the order. */
+  private static async ownStockItem(db: any, branchId: string | null, item: any) {
+    if (branchId) return branchMaterial(db, branchId, item);
+    if (await branchIdOf(item.franchiseId, db)) throw new AppError(`"${item.name}" belongs to a branch. Select HQ's own item.`, 400);
+    return item;
+  }
+
+  private static assertDistinctLines(lines: Array<{ inventoryItemId: string; itemName: string }>) {
+    const seen = new Set<string>();
+    for (const line of lines) {
+      if (seen.has(line.inventoryItemId)) throw new AppError(`"${line.itemName}" is on this order more than once. Merge the lines.`, 400);
+      seen.add(line.inventoryItemId);
+    }
+  }
+
   static async linkMaterialToVendor(vendorId: string, materialId: string, price?: number, quantity?: number) {
+    const [vendor, material] = await Promise.all([
+      prisma.vendor.findUnique({ where: { id: vendorId }, select: { franchiseId: true } }),
+      prisma.inventoryItem.findUnique({ where: { id: materialId } })
+    ]);
+    if (!vendor || !material) throw new AppError('Vendor or material not found.', 404);
+    if (vendor.franchiseId !== await branchIdOf(material.franchiseId)) throw new AppError('The vendor and the material belong to different branches.', 400);
+    if (vendor.franchiseId) await assertBranchMayBuy(prisma, material);
     await prisma.vendorMaterial.upsert({
       where: { vendorId_materialId: { vendorId, materialId } },
       update: { price, quantity, lastUpdated: new Date() },
@@ -1589,11 +1638,9 @@ export class ProcurementService {
     };
   }
 
-  static async getPurchaseOrders(franchiseId?: string) {
+  static async getPurchaseOrders(scope: VendorScope = {}) {
     const orders = await prisma.procurementOrder.findMany({
-      where: {
-        ...(franchiseId ? { franchiseId } : {})
-      },
+      where: { vendor: scope },
       include: {
         vendor: true,
         poItems: { include: { inventoryItem: true } },
@@ -1806,8 +1853,8 @@ export class ProcurementService {
     throw new Error('This legacy direct-receive endpoint is disabled. Use the GRN flow instead: create a GRN from the PO, then approve it.');
   }
 
-  static async filterVendors(filters: any) {
-    const vendors = await this.getVendors();
+  static async filterVendors(filters: any, scope: VendorScope = {}) {
+    const vendors = await this.getVendors(scope);
     return vendors.filter(v => {
       if (filters.materialId) {
         if (!v.suppliedMaterials.some((m: any) => m.materialId === filters.materialId)) return false;
@@ -1826,9 +1873,9 @@ export class ProcurementService {
     });
   }
 
-  static async getVendorsSummary() {
+  static async getVendorsSummary(scope: VendorScope = {}) {
     try {
-      const vendors = await this.getVendors();
+      const vendors = await this.getVendors(scope);
       const totalAdvance = vendors.reduce((s, v) => s + (v.advance || 0), 0);
       const totalDue = vendors.reduce((s, v) => s + (v.due || 0), 0);
       const totalPurchased = vendors.reduce((s, v) => s + (v.totalPurchased || 0), 0);
@@ -1836,7 +1883,7 @@ export class ProcurementService {
         totalVendors: vendors.length, 
         totalOwed: totalDue, 
         totalAdvance, 
-        totalMaterials: await prisma.vendorMaterial.count().catch(() => 0),
+        totalMaterials: await prisma.vendorMaterial.count({ where: { vendor: scope } }).catch(() => 0),
         totalPurchased
       };
     } catch (e) {

@@ -1,25 +1,34 @@
 import { Request, Response } from 'express';
+import prisma from '../../lib/prisma';
 import { ProcurementService } from './procurement.service';
 import { IsolationUtil } from '../../utils/isolation.util';
+import { isSuperAdmin } from '../../utils/ownership.util';
+import { vendorScope } from './purchase-scope';
 import { actorFromUser } from '../../lib/audit-log';
+
+const branchOfVendor = async (id: unknown) => typeof id === 'string' && id
+  ? (await prisma.vendor.findUnique({ where: { id }, select: { franchiseId: true } }))?.franchiseId : null;
 
 export class ProcurementController {
   // --- Supplier (Vendor) Management ---
   static async createVendor(req: Request, res: Response) {
     try {
-      const vendor = await ProcurementService.createVendor(req.body);
+      const user = (req as any).user;
+      // A branch's vendor is always its own, whatever the request says.
+      const franchiseId = isSuperAdmin(user) ? req.body?.franchiseId : await IsolationUtil.enforceFranchiseMatch(user);
+      const vendor = await ProcurementService.createVendor({ ...req.body, franchiseId });
       res.status(201).json(vendor);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
-  static async getAllVendors(_req: Request, res: Response) {
+  static async getAllVendors(req: Request, res: Response) {
     try {
-      const vendors = await ProcurementService.getVendors();
+      const vendors = await ProcurementService.getVendors(await vendorScope((req as any).user, req.query.franchiseId));
       res.json(vendors);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -29,7 +38,7 @@ export class ProcurementController {
       if (!vendor) return res.status(404).json({ error: 'Vendor not found' });
       res.json(vendor);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -38,7 +47,7 @@ export class ProcurementController {
       const vendor = await ProcurementService.updateVendor(req.params.id, req.body);
       res.json(vendor);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -47,7 +56,7 @@ export class ProcurementController {
       await ProcurementService.deleteVendor(req.params.id);
       res.json({ message: 'Vendor deleted' });
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -55,7 +64,9 @@ export class ProcurementController {
   static async createPO(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
+      // Without a branch named, HQ's order follows its vendor (createPurchaseOrder checks the two agree).
+      const franchiseId = isSuperAdmin(user) && !req.body.franchiseId && (await branchOfVendor(req.body.vendorId))
+        || await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
 
       const po = await ProcurementService.createPurchaseOrder({ ...req.body, franchiseId }, actorFromUser(user));
       res.status(201).json(po);
@@ -68,15 +79,10 @@ export class ProcurementController {
   static async getPOs(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = user?.role === 'SUPER_ADMIN'
-        ? (req.query.franchiseId as string || franchiseFilter.franchiseId)
-        : franchiseFilter.franchiseId;
-
-      const pos = await ProcurementService.getPurchaseOrders(franchiseId);
+      const pos = await ProcurementService.getPurchaseOrders(await vendorScope(user, req.query.franchiseId));
       res.json(pos);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -90,7 +96,7 @@ export class ProcurementController {
       }
       res.json(po);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -110,7 +116,7 @@ export class ProcurementController {
       const updatedPO = await ProcurementService.receiveGoods(req.params.id);
       res.status(200).json(updatedPO);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 
@@ -126,7 +132,7 @@ export class ProcurementController {
       const updatedPo = await ProcurementService.updatePO(req.params.id, req.body);
       res.json(updatedPo);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 
@@ -135,7 +141,7 @@ export class ProcurementController {
       const po = await ProcurementService.approvePO(req.params.id);
       res.json(po);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 
@@ -145,7 +151,7 @@ export class ProcurementController {
       const po = await ProcurementService.updatePOStatus(req.params.id, status);
       res.json(po);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 
@@ -211,7 +217,7 @@ export class ProcurementController {
       const po = await ProcurementService.applyAdvanceToPO(req.params.id);
       res.json(po);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 
@@ -221,7 +227,7 @@ export class ProcurementController {
       const link = await ProcurementService.linkMaterialToVendor(vendorId, materialId, price, quantity);
       res.json(link);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -230,16 +236,16 @@ export class ProcurementController {
       const materials = await ProcurementService.getVendorReturnableMaterials(req.params.id);
       res.json(materials);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
-  static async getVendorSummary(_req: Request, res: Response) {
+  static async getVendorSummary(req: Request, res: Response) {
     try {
-      const summary = await ProcurementService.getVendorsSummary();
+      const summary = await ProcurementService.getVendorsSummary(await vendorScope((req as any).user, req.query.franchiseId));
       res.json(summary);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -251,10 +257,10 @@ export class ProcurementController {
         balanceType,
         minPrice,
         maxPrice
-      });
+      }, await vendorScope((req as any).user, req.query.franchiseId));
       res.json(data);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -264,7 +270,7 @@ export class ProcurementController {
       const data = await ProcurementService.getVendorLedger(req.params.id, req.query);
       res.json(data);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -273,7 +279,7 @@ export class ProcurementController {
       const data = await ProcurementService.recordPayment(req.params.id, req.body);
       res.json(data);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 
@@ -283,7 +289,7 @@ export class ProcurementController {
       const data = await ProcurementService.recordAdjustment(req.params.id, amount, type, note, referenceType);
       res.json(data);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -292,7 +298,7 @@ export class ProcurementController {
       const aging = await ProcurementService.getVendorAging(req.params.id);
       res.json(aging);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -301,7 +307,7 @@ export class ProcurementController {
       const data = await ProcurementService.getNextPONumber();
       res.json(data);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -310,7 +316,7 @@ export class ProcurementController {
       const data = await ProcurementService.getNextPaymentNumber(req.query.date as string | undefined);
       res.json(data);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 }

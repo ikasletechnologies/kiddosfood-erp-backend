@@ -1785,6 +1785,14 @@ export class FinanceService {
         tx
       );
 
+      // A vendor is paid (or refunds) through an account of its own branch.
+      if ((data.entityType || (flow === 'OUT' ? 'VENDOR' : '')) === 'VENDOR' && entityId && account) {
+        const vendor = await tx.vendor.findUnique({ where: { id: entityId }, select: { franchiseId: true } });
+        if (vendor && (await ownerKeyOf(vendor.franchiseId, tx)) !== (await ownerKeyOf(account.franchiseId, tx))) {
+          throw new PaymentValidationError('INVALID_ACCOUNT_FOR_PAYMENT_MODE', `"${account.name}" belongs to a different branch than this vendor. Choose an account of the vendor's own branch.`);
+        }
+      }
+
       // 2. Balance check for OUTFLOW + PAID
       if (flow === 'OUT' && status === 'PAID') {
         if (!account) throw new PaymentValidationError('INVALID_ACCOUNT_FOR_PAYMENT_MODE', `Source account not found.`);

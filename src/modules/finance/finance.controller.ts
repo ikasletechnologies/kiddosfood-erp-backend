@@ -549,13 +549,12 @@ export class FinanceController {
       await assertCanActOnFranchise(user, inv.order?.franchiseId, 'invoice');
     }
     const party = String(body.entityType || '').toUpperCase();
+    if (typeof body.entityId === 'string' && body.entityId && party === 'VENDOR') await assertOwns(user, 'vendor', body.entityId);
     if (typeof body.entityId === 'string' && body.entityId && (party === 'CUSTOMER' || party === 'DEALER')) {
       await assertOwns(user, party === 'DEALER' ? 'dealer' : 'customer', body.entityId);
     }
     if (typeof body.vendorInvoiceId === 'string') {
-      const vInv = await prisma.vendorInvoice.findUnique({ where: { id: body.vendorInvoiceId }, select: { procurementOrder: { select: { franchiseId: true } } } });
-      if (!vInv) throw new AppError('Vendor bill not found', 404);
-      await assertCanActOnFranchise(user, vInv.procurementOrder?.franchiseId, 'vendor bill');
+      await assertOwns(user, 'vendorBill', body.vendorInvoiceId);
     }
   }
 

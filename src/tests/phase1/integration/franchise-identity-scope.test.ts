@@ -28,12 +28,12 @@ before(async () => {
 });
 after(async () => { await srv?.close(); });
 
-test('1. production, recipes and receiving stock against a PO are HQ only', async () => {
+test('1. production, recipes and requisitions are HQ only', async () => {
   const id = uid();
   for (const url of ['/api/production/history', '/api/production/batches-all', '/api/production/batches-pending-qc', '/api/production/packagings', '/api/production/cartons', '/api/production/costing-settings', '/api/production/recalls', `/api/production/${id}`, '/api/recipes']) {
     assert.equal((await api('GET', url, faA)).status, 403, url);
   }
-  for (const url of [`/api/grn/from-po/${id}`, '/api/purchase/requisitions', '/api/production/batch', `/api/production/batches/${id}/recall/block-sales`]) {
+  for (const url of ['/api/purchase/requisitions', '/api/production/batch', `/api/production/batches/${id}/recall/block-sales`]) {
     assert.equal((await api('POST', url, faA, {})).status, 403, url);
   }
   ok(await api('GET', '/api/production/history', sa));

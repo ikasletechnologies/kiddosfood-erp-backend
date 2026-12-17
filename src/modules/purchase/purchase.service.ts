@@ -3,6 +3,7 @@ import prisma from '../../lib/prisma';
 import { ProcurementService } from '../procurement/procurement.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { PurchaseLotsService } from '../inventory/purchase-lots.service';
+import { assertSameBooks, VendorScope } from '../procurement/purchase-scope';
 import { purchaseLineTax } from '../procurement/purchase-tax';
 import { syncPOReceiptState } from '../procurement/po-fulfilment';
 import { AppError } from '../../middleware/error.middleware';
@@ -130,6 +131,7 @@ export class PurchaseService {
      notes?: string;
      items: Array<{ itemName: string; quantity: number; unit: string; quotedRate: number; notes?: string }>;
   }) {
+     await assertSameBooks(prisma, data.vendorId, { franchiseId: null }); // RFQs are HQ's
      const totalAmount = data.items.reduce((s, i) => s + i.quantity * i.quotedRate, 0);
 
      return prisma.vendorQuotation.create({
@@ -191,7 +193,7 @@ export class PurchaseService {
         let inventoryItem = prItemsByName.get(key);
         if (!inventoryItem) {
           inventoryItem = await prisma.inventoryItem.findFirst({
-            where: { name: { equals: item.itemName, mode: 'insensitive' } }
+            where: { franchiseId: null, name: { equals: item.itemName, mode: 'insensitive' } }
           }) || undefined;
         }
         if (!inventoryItem) {
@@ -230,8 +232,8 @@ export class PurchaseService {
 
   // ─── Purchase Returns ────────────────────────────────────────────────────────
 
-  static async getPurchaseReturns(filters: { vendorId?: string; status?: string; search?: string; procurementOrderId?: string; id?: string }) {
-    const where: any = {};
+  static async getPurchaseReturns(filters: { vendorId?: string; status?: string; search?: string; procurementOrderId?: string; id?: string }, scope: VendorScope = {}) {
+    const where: any = { vendor: scope };
     if (filters.id) where.id = filters.id;
     if (filters.vendorId) where.vendorId = filters.vendorId;
     if (filters.status) where.status = filters.status;
@@ -418,6 +420,11 @@ export class PurchaseService {
       if (!Number.isFinite(q) || q <= 0) throw new AppError('Every return item needs a quantity greater than zero.', 400);
     }
 
+    if (data.procurementOrderId) {
+      const po = await prisma.procurementOrder.findUnique({ where: { id: data.procurementOrderId }, select: { vendorId: true } });
+      if (!po || po.vendorId !== data.vendorId) throw new AppError('The purchase order does not belong to this vendor.', 400);
+    }
+
     // Lot fields are only ever set below, after server-side validation.
     let resolvedItems: ReturnItemInput[] = data.items.map(({ itemName, quantity, unit, rate }) => ({ itemName, quantity, unit, rate }));
 
@@ -514,17 +521,11 @@ export class PurchaseService {
         // — more precise than the vendor-wide weighted average when a
         // specific PO/bill is known. Never re-derives from raw data.items,
         // or the quantity validation above would be silently bypassed.
-        resolvedItems = await Promise.all(resolvedItems.map(async (item) => {
+        resolvedItems = resolvedItems.map((item) => {
           if (item.inventoryBatchId) return item; // lot-linked: keeps its own lot cost
-          const material = await prisma.inventoryItem.findFirst({
-            where: { name: { equals: item.itemName, mode: 'insensitive' } }
-          });
-          if (material && effectiveRateMap.has(material.id)) {
-            const effectiveRate = effectiveRateMap.get(material.id)!;
-            return { ...item, rate: effectiveRate.toDecimalPlaces(4).toNumber() };
-          }
-          return item;
-        }));
+          const effectiveRate = item.materialId ? effectiveRateMap.get(item.materialId) : undefined;
+          return effectiveRate ? { ...item, rate: effectiveRate.toDecimalPlaces(4).toNumber() } : item;
+        });
       }
     }
 
@@ -650,7 +651,7 @@ export class PurchaseService {
    * of exactly that lot at its own cost; legacy name-only lines keep the
    * previous FIFO behaviour unchanged.
    */
-  private static async postReturnStock(tx: any, pr: { id: string; returnNumber: string; vendor: { name: string }; items: any[] }) {
+  private static async postReturnStock(tx: any, pr: { id: string; returnNumber: string; vendor: { name: string; franchiseId: string | null }; items: any[] }) {
     for (const item of pr.items) {
       const note = `Purchase Return ${pr.returnNumber} to ${pr.vendor.name}`;
 
@@ -673,8 +674,9 @@ export class PurchaseService {
         continue;
       }
 
+      // The vendor's branch owns the stock; another branch may stock the same name.
       const material = await tx.inventoryItem.findFirst({
-        where: { name: { equals: item.itemName, mode: 'insensitive' } }
+        where: item.materialId ? { id: item.materialId } : { franchiseId: pr.vendor.franchiseId, name: { equals: item.itemName, mode: 'insensitive' } }
       });
       if (material) {
         await InventoryService.recordMovement(tx, {
