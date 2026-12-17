@@ -7,6 +7,7 @@ import { LogisticsService } from './logistics.service';
 import { ProductRequestService } from './product-request.service';
 import prisma from '../../lib/prisma';
 import { encryptField } from '../../lib/field-crypto';
+import { gstinConflict } from '../finance/gst-registration';
 import { FieldValidationError, validateKycFields, validateGstFields } from './franchise.validation';
 
 // Field-specific validation errors (400, or 409 for a duplicate email) carry a
@@ -78,6 +79,8 @@ export class FranchiseController {
       const { data: kyc, errors } = validateKycFields(kycInput);
       const gst = validateGstFields(req.body);
       Object.assign(errors, gst.errors);
+      const taken = await gstinConflict(gst.data.gstNumber, req.params.id);
+      if (taken && !errors.gstNumber) errors.gstNumber = taken;
       if (Object.keys(errors).length) throw new FieldValidationError(errors);
       if (actor.role !== 'SUPER_ADMIN' && gst.data.gstNumber !== undefined) {
         // The GSTIN goes on every tax invoice, so only HQ sets it.

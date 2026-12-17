@@ -41,11 +41,8 @@ export class DashboardService {
       // Vendor Payables — reuse the same VENDOR-ledger balance formula the
       // working Reports > All Parties (Payables) view already uses, instead
       // of a second CREDIT/DEBIT groupBy living only in the dashboard.
-      // VendorLedger has no franchiseId column at all (vendors are global),
-      // so this figure is always company-wide regardless of outlet filter —
-      // an existing architectural limitation, not something a dashboard
-      // query can scope around.
-      FinanceService.getAllPartiesData(undefined, undefined, undefined, { datasetType: 'PAYABLE' }),
+      // Each branch has its own vendors, so this follows the outlet filter.
+      FinanceService.getAllPartiesData(franchiseId, undefined, undefined, { datasetType: 'PAYABLE' }),
       // Pending Receivables — the general "who owes us" figure across every
       // CUSTOMER/DEALER/FRANCHISE party (unpaid/partial invoices only,
       // returns/cancellations already excluded), not the Dealer-only subset
@@ -170,8 +167,7 @@ export class DashboardService {
     // Vendor Payables: payableParties already carries only VENDOR rows with
     // currentBalance < 0 meaning "amount owed to that vendor" (see
     // FinanceService.getAllPartiesData / getAllPartiesReport's
-    // payableBalance mapping) — sum their absolute value. Always
-    // company-wide (VendorLedger has no franchiseId column).
+    // payableBalance mapping) — sum their absolute value.
     const vendorPayables = payableParties.reduce((sum: number, p: any) => sum + (p.currentBalance < 0 ? Math.abs(p.currentBalance) : 0), 0);
 
     // Pending Receivables: receivableParties carries CUSTOMER/DEALER/

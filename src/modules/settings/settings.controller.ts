@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { gstinConflict } from '../finance/gst-registration';
 import { SettingsService } from './settings.service';
 
 export class SettingsController {
@@ -39,6 +40,8 @@ export class SettingsController {
 
   static async updateCompanyProfile(req: Request, res: Response) {
     try {
+      const taken = await gstinConflict(req.body?.gstin || req.body?.gstNumber, 'hq');
+      if (taken) return res.status(400).json({ error: taken });
       const profile = await SettingsService.updateCompanyProfile(req.body);
       res.json(profile);
     } catch (error) {

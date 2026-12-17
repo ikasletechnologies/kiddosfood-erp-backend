@@ -69,22 +69,14 @@ export class ProcurementService {
       throw new Error("Registered Office Address is required.");
     }
 
-    // ROBUST CODE GENERATION (Find max to prevent collisions)
-    const lastVendor = await prisma.vendor.findFirst({
-      orderBy: { vendorCode: 'desc' },
-      select: { vendorCode: true }
-    });
-
-    let nextNum = 1;
-    if (lastVendor?.vendorCode) {
-      const match = lastVendor.vendorCode.match(/\d+/);
-      if (match) nextNum = parseInt(match[0]) + 1;
-    }
-    
-    const vendorCode = `V-${nextNum.toString().padStart(4, '0')}`;
-
     try {
       return await prisma.$transaction(async (tx) => {
+        // Next V-nnnn code. The lock makes two vendors added at once queue up,
+        // and vendors without a code are left out (they would sort first).
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext('vendor_code'))`;
+        const lastVendor = await tx.vendor.findFirst({ where: { vendorCode: { startsWith: 'V-' } }, orderBy: { vendorCode: 'desc' }, select: { vendorCode: true } });
+        const vendorCode = `V-${((parseInt(lastVendor?.vendorCode?.slice(2) || '0', 10) || 0) + 1).toString().padStart(4, '0')}`;
+
         const vendor = await tx.vendor.create({
           data: {
             vendorCode,

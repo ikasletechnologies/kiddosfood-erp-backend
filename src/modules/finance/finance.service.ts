@@ -181,6 +181,7 @@ import { splitGstAmount, computeGstUtilization, resolveSellerStatesFor } from '.
 import { isLotExpired } from '../inventory/lot-eligibility';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
+import { creditNotesOf, debitNotesWhere, gstBooks, GstBooks, gstPartiesFor, inwardFromHq, sumNotes } from './gst-registration';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
 import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
@@ -313,6 +314,9 @@ function normalizeReportFilters(param1?: any, param2?: any, param3?: any, param4
 // sales.service.ts convertProformaToInvoice). A POS/walk-in order (any other
 // orderType) is only final once COMPLETED/REFUNDED, same as before. CANCELLED
 // is never final for either.
+/** `where` on Order: sales made under the registration. */
+const saleBooks = (books: GstBooks) => books.all ? {} : { franchiseId: books.branchId ?? books.hqId ?? '__NO_HQ__' };
+
 function finalSaleWhere(extra: Record<string, any> = {}) {
   return {
     ...extra,
@@ -1421,64 +1425,27 @@ export class FinanceService {
     }));
   }
 
+  // Party-wise GST, from the same documents GSTR-1 and GSTR-2 use, so the
+  // totals agree with GSTR-3B.
   static async getGstReportData(franchiseIdOrFilters?: any, startDateParam?: string, endDateParam?: string) {
     const { franchiseId, startDate, endDate } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
-    const { start, end } = parseInclusiveDates(startDate, endDate);
-    const dateFilter = (start || end) ? {
-      createdAt: {
-        ...(start ? { gte: start } : {}),
-        ...(end ? { lte: end } : {})
-      }
-    } : {};
-
-    const [sales, purchases] = await Promise.all([
-      prisma.order.findMany({
-        where: {
-          ...(franchiseId ? { franchiseId } : {}),
-          ...dateFilter,
-          status: 'COMPLETED'
-        },
-        include: { customer: true }
-      }),
-      prisma.procurementOrder.findMany({
-        where: {
-          ...(franchiseId ? { franchiseId } : {}),
-          ...dateFilter,
-          status: { not: 'CANCELLED' as any }
-        },
-        include: { vendor: true }
-      })
+    const [outward, inward] = await Promise.all([
+      this.getGSTR1Data({ franchiseId, startDate, endDate }),
+      this.getGSTR2Data({ franchiseId, startDate, endDate })
     ]);
-
     const partyMap: Record<string, { partyName: string; saleTax: number; purchaseTax: number }> = {};
+    const row = (name: string) => (partyMap[name] ??= { partyName: name, saleTax: 0, purchaseTax: 0 });
+    for (const r of [...outward.sale, ...outward.creditNotes]) row(r.partyName).saleTax += r.totalTax;
+    for (const r of [...inward.data, ...inward.debitNotes]) row(r.vendorName).purchaseTax += r.totalTax;
 
-    // Process sales (Tax In / Sale Tax)
-    sales.forEach(s => {
-      const name = s.customer?.name || "Cash Customer";
-      if (!partyMap[name]) {
-        partyMap[name] = { partyName: name, saleTax: 0, purchaseTax: 0 };
-      }
-      partyMap[name].saleTax += s.taxAmount || 0;
-    });
-
-    // Process purchases (Tax Out / Purchase Tax)
-    purchases.forEach(p => {
-      const name = p.vendor?.name || "Raw Material Vendor";
-      if (!partyMap[name]) {
-        partyMap[name] = { partyName: name, saleTax: 0, purchaseTax: 0 };
-      }
-      partyMap[name].purchaseTax += (p.cgst || 0) + (p.sgst || 0) + (p.igst || 0);
-    });
-
-    const data = Object.values(partyMap);
-    const totalTaxIn = data.reduce((acc, r) => acc + r.saleTax, 0);
-    const totalTaxOut = data.reduce((acc, r) => acc + r.purchaseTax, 0);
-
-    return { data, totalTaxIn, totalTaxOut };
+    const data = Object.values(partyMap).map(r => ({ ...r, saleTax: Number(r.saleTax.toFixed(2)), purchaseTax: Number(r.purchaseTax.toFixed(2)) }));
+    const total = (key: 'saleTax' | 'purchaseTax') => Number(data.reduce((acc, r) => acc + r[key], 0).toFixed(2));
+    return { data, totalTaxIn: total('saleTax'), totalTaxOut: total('purchaseTax') };
   }
 
   static async getGstRateReportData(franchiseIdOrFilters?: any, startDateParam?: string, endDateParam?: string) {
     const { franchiseId, startDate, endDate } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
+    const books = await gstBooks(franchiseId);
     const dateFilter = buildCreatedAtFilter(startDate, endDate);
     const billDateFilter = buildBillDateFilter(startDate, endDate);
 
@@ -1486,7 +1453,7 @@ export class FinanceService {
     // both TAX_INVOICE (any non-CANCELLED status) and POS (COMPLETED/REFUNDED).
     const orders = await prisma.order.findMany({
       where: finalSaleWhere({
-        ...(franchiseId ? { franchiseId } : {}),
+        ...saleBooks(books),
         ...dateFilter
       }),
       select: { subTotal: true, taxAmount: true }
@@ -1498,13 +1465,14 @@ export class FinanceService {
     const invoices = await prisma.vendorInvoice.findMany({
       where: {
         procurementOrder: {
-          ...(franchiseId ? { franchiseId } : {}),
+          ...books.orders,
           status: { not: 'CANCELLED' as any }
         },
         ...billDateFilter
       },
       select: { subtotal: true, cgst: true, sgst: true, igst: true }
     });
+    for (const r of await inwardFromHq(books, finalSaleWhere(dateFilter))) invoices.push({ subtotal: r.taxableValue, cgst: r.cgst, sgst: r.sgst, igst: r.igst });
 
     const knownBrackets = [5, 12, 18, 28];
     type RateRow = {
@@ -4534,10 +4502,11 @@ export class FinanceService {
     const targetPartyName = (filters.partyName || filters.search || '').trim();
     const { start, end } = parseInclusiveDates(startDate, endDate);
 
-    // A branch sees the parties and money of its own sales. Vendors, and what
-    // other franchises owe, are HQ's.
+    // A branch sees the parties and money of its own sales, and its own
+    // vendors. What other franchises owe is HQ's.
     const hq = await FranchiseService.getHqFranchiseOrNull();
     const branchId = franchiseId && franchiseId !== hq?.id ? franchiseId : null;
+    const vendorsOfBooks = franchiseId ? { franchiseId: branchId } : {};
 
     // Fetch all customers, dealers, vendors, and franchises for dropdown & identification
     const [customersList, dealersList, vendorsList, franchisesList] = await Promise.all([
@@ -4550,7 +4519,7 @@ export class FinanceService {
         select: { id: true, name: true, phone: true }
       }),
       prisma.vendor.findMany({
-        where: branchId ? { id: { in: [] } } : {},
+        where: vendorsOfBooks,
         select: { id: true, name: true, contact: true }
       }),
       prisma.franchise.findMany({
@@ -4979,7 +4948,7 @@ export class FinanceService {
       // If no party selected, aggregate from all recent transactions across the system
       const [vendorInvoices, vendorPayments, posOrders, posPayments] = await Promise.all([
         prisma.vendorInvoice.findMany({
-          where: { ...(branchId ? { id: { in: [] } } : {}), ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) },
+          where: { vendor: vendorsOfBooks, ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {}) },
           include: { vendor: true },
           take: 50,
           orderBy: { createdAt: 'desc' }
@@ -5006,7 +4975,7 @@ export class FinanceService {
         prisma.procurementOrder.findMany({
           where: {
             status: { not: 'CANCELLED' },
-            ...(branchId ? { id: { in: [] } } : {}),
+            vendor: vendorsOfBooks,
             ...(start || end ? { createdAt: { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) } } : {})
           },
           include: { vendor: true },
@@ -5306,7 +5275,7 @@ export class FinanceService {
     const invoices = await prisma.vendorInvoice.findMany({
       where: {
         status: { in: ['PAID', 'PENDING'] },
-        ...(franchiseId ? { warehouse: { primaryForFranchises: { some: { id: franchiseId } } } } : {}),
+        ...(franchiseId ? { procurementOrder: (await gstBooks(franchiseId)).orders } : {}),
         ...billDateFilter
       },
       include: { 
@@ -5833,6 +5802,7 @@ export class FinanceService {
       }),
       prisma.purchaseReturn.findMany({
         where: {
+          ...(franchiseId ? { vendor: (await gstBooks(franchiseId)).vendors } : {}),
           status: { notIn: ['REJECTED'] },
           ...dateFilter
         },
@@ -6727,14 +6697,15 @@ export class FinanceService {
 
   static async getGSTR1Data(franchiseIdOrFilters?: any, startDateParam?: string | Date, endDateParam?: string | Date) {
     const { franchiseId, startDate, endDate, extra } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
+    const books = await gstBooks(franchiseId);
     const dateFilter = buildCreatedAtFilter(startDate, endDate);
     const partyId = extra?.partyId;
     const gstRate = extra?.gstRate !== undefined && extra?.gstRate !== '' ? Number(extra.gstRate) : undefined;
 
     const orders = await prisma.order.findMany({
       where: finalSaleWhere({
-        ...(franchiseId ? { franchiseId } : {}),
-        ...(partyId ? { customerId: partyId } : {}),
+        ...saleBooks(books),
+        ...(partyId ? { AND: [{ OR: [{ customerId: partyId }, { partyId }] }] } : {}),
         ...dateFilter
       }),
       include: { customer: true, franchise: { select: { location: true } }, orderItems: { include: { product: true } } },
@@ -6743,9 +6714,12 @@ export class FinanceService {
 
     const sellerStates = await resolveSellerStatesFor(orders.map((o) => o.franchiseId));
 
+    const partyOf = await gstPartiesFor(orders);
+
     const toRow = (o: any) => {
+      const party = partyOf(o);
       const split = splitGstAmount(o.taxAmount || 0, o.stateOfSupply, sellerStates.get(o.franchiseId) ?? null);
-      const isB2B = Boolean(o.customer?.gstNumber && o.customer.gstNumber.trim() !== '');
+      const isB2B = Boolean(party.gstin);
       const taxableValue = o.subTotal || 0;
       const taxAmount = o.taxAmount || 0;
       const taxRate = taxableValue > 0 ? Number(((taxAmount / taxableValue) * 100).toFixed(2)) : 0;
@@ -6753,9 +6727,9 @@ export class FinanceService {
       return {
         invoiceNo: o.invoiceNum || o.id,
         date: o.createdAt.toISOString().split('T')[0],
-        partyName: o.customer?.name || 'Cash Customer',
-        gstin: o.customer?.gstNumber || '—',
-        customerGstin: o.customer?.gstNumber || '—',
+        partyName: party.name,
+        gstin: party.gstin || '—',
+        customerGstin: party.gstin || '—',
         b2bType: isB2B ? 'B2B' : 'B2C',
         placeOfSupply: o.stateOfSupply || '—',
         value: o.totalAmount || 0,
@@ -6786,29 +6760,17 @@ export class FinanceService {
     // Applicable Sales Credit Notes (approved returns with a backfilled tax
     // split) adjust GSTR-1 as negative rows rather than mutating the
     // original Tax Invoice.
-    const creditNoteRows = await prisma.returnOrder.findMany({
-      where: {
-        // APPROVED and COMPLETED (refunded) both count — recordRefund moves
-        // a return from APPROVED to COMPLETED, and it must not drop out of
-        // GSTR-1 just because the refund was paid out.
-        status: { in: ['APPROVED', 'COMPLETED'] },
-        taxAmount: { not: null },
-        ...(franchiseId ? { franchiseId } : {}),
-        ...(partyId ? { customerId: partyId } : {}),
-        ...dateFilter
-      },
-      include: { customer: true }
-    });
-    const creditNotes = creditNoteRows.map((r) => ({
-      invoiceNo: r.returnNumber,
-      date: r.createdAt.toISOString().split('T')[0],
-      partyName: r.customer?.name || 'Cash Customer',
-      gstin: r.customer?.gstNumber || '—',
-      taxableValue: -(r.taxableValue || 0),
-      cgst: -(r.cgst || 0),
-      sgst: -(r.sgst || 0),
-      igst: -(r.igst || 0),
-      totalTax: -(r.taxAmount || 0)
+    const { issued } = await creditNotesOf(books, dateFilter);
+    const creditNotes = issued.filter((r) => !partyId || r.customerId === partyId).map((r) => ({
+      invoiceNo: r.number,
+      date: r.date.toISOString().split('T')[0],
+      partyName: r.partyName,
+      gstin: r.gstin,
+      taxableValue: -r.taxableValue,
+      cgst: -r.cgst,
+      sgst: -r.sgst,
+      igst: -r.igst,
+      totalTax: -r.taxAmount
     }));
 
     const totalTaxableValue = sale.reduce((s, r) => s + r.taxableValue, 0) + creditNotes.reduce((s, r) => s + r.taxableValue, 0);
@@ -6830,6 +6792,7 @@ export class FinanceService {
     // date). PurchaseReturn has no equivalent separate date field, so debit
     // notes below still filter on createdAt.
     const billDateFilter = buildBillDateFilter(startDate, endDate);
+    const books = await gstBooks(franchiseId);
     const dateFilter = buildCreatedAtFilter(startDate, endDate);
     const partyId = extra?.partyId;
     const gstRate = extra?.gstRate !== undefined && extra?.gstRate !== '' ? Number(extra.gstRate) : undefined;
@@ -6839,7 +6802,7 @@ export class FinanceService {
     // not create GST entries."
     const invoices = await prisma.vendorInvoice.findMany({
       where: {
-        procurementOrder: { ...(franchiseId ? { franchiseId } : {}), status: { not: 'CANCELLED' as any } },
+        procurementOrder: { ...books.orders, status: { not: 'CANCELLED' as any } },
         ...(partyId ? { vendorId: partyId } : {}),
         ...billDateFilter
       },
@@ -6880,6 +6843,16 @@ export class FinanceService {
         status: inv.status
       };
     });
+    // A branch's purchases from HQ are HQ's invoices to it.
+    if (!partyId || partyId === books.hqId) {
+      data.push(...(await inwardFromHq(books, finalSaleWhere(dateFilter))).map(r => ({
+        invoiceNumber: r.invoiceNumber, poNumber: '—', date: r.date.toISOString().split('T')[0],
+        vendorName: r.vendorName, vendorGstin: r.vendorGstin, placeOfSupply: r.placeOfSupply, taxableValue: r.taxableValue,
+        taxRate: r.taxableValue > 0 ? Number(((r.totalTax / r.taxableValue) * 100).toFixed(2)) : 0,
+        igst: r.igst, cgst: r.cgst, sgst: r.sgst, cessAmount: 0, reverseCharge: 'N',
+        totalTax: r.totalTax, eligibleItc: r.totalTax, totalAmount: r.totalAmount, status: r.status as any
+      })));
+    }
     if (gstRate !== undefined && !Number.isNaN(gstRate)) {
       data = data.filter((r) => r.taxRate === gstRate);
     }
@@ -6888,11 +6861,8 @@ export class FinanceService {
     // than mutating the original Purchase Bill.
     const debitNoteRows = await prisma.purchaseReturn.findMany({
       where: {
-        status: 'COMPLETED',
-        taxAmount: { not: null },
-        ...(franchiseId ? { procurementOrder: { franchiseId } } : {}),
-        ...(partyId ? { vendorId: partyId } : {}),
-        ...dateFilter
+        ...debitNotesWhere(books, dateFilter),
+        ...(partyId ? { vendorId: partyId } : {})
       },
       include: { vendor: true }
     });
@@ -6908,6 +6878,13 @@ export class FinanceService {
       totalTax: -(r.taxAmount || 0)
     }));
 
+    if (!partyId || partyId === books.hqId) {
+      debitNotes.push(...(await creditNotesOf(books, dateFilter)).received.map(r => ({
+        returnNumber: r.number, date: r.date.toISOString().split('T')[0], vendorName: r.partyName, vendorGstin: r.gstin,
+        taxableValue: -r.taxableValue, cgst: -r.cgst, sgst: -r.sgst, igst: -r.igst, totalTax: -r.taxAmount
+      })));
+    }
+
     const totalTaxableValue = data.reduce((s, r) => s + r.taxableValue, 0) + debitNotes.reduce((s, r) => s + r.taxableValue, 0);
     const totalInputGST = data.reduce((s, r) => s + r.totalTax, 0) + debitNotes.reduce((s, r) => s + r.totalTax, 0);
 
@@ -6921,30 +6898,32 @@ export class FinanceService {
 
   static async getGSTR3BData(franchiseIdOrFilters?: any, startDateParam?: string | Date, endDateParam?: string | Date) {
     const { franchiseId, startDate, endDate } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
+    const books = await gstBooks(franchiseId);
     const dateFilter = buildCreatedAtFilter(startDate, endDate);
     const billDateFilter = buildBillDateFilter(startDate, endDate);
 
-    const [orders, purchasesAgg, creditNoteAgg, debitNoteAgg] = await Promise.all([
+    const [orders, purchasesAgg, creditNotes, debitNotes, inward] = await Promise.all([
       prisma.order.findMany({
-        where: finalSaleWhere({ ...(franchiseId ? { franchiseId } : {}), ...dateFilter }),
-        select: { subTotal: true, taxAmount: true, totalAmount: true, stateOfSupply: true, franchiseId: true }
+        where: finalSaleWhere({ ...saleBooks(books), ...dateFilter }),
+        select: { subTotal: true, taxAmount: true, totalAmount: true, stateOfSupply: true, franchiseId: true, partyType: true, partyId: true, customer: { select: { name: true, gstNumber: true } } }
       }),
       prisma.vendorInvoice.aggregate({
         where: {
-          procurementOrder: { ...(franchiseId ? { franchiseId } : {}), status: { not: 'CANCELLED' as any } },
+          procurementOrder: { ...books.orders, status: { not: 'CANCELLED' as any } },
           ...billDateFilter
         },
         _sum: { subtotal: true, cgst: true, sgst: true, igst: true }
       }),
-      prisma.returnOrder.aggregate({
-        where: { status: { in: ['APPROVED', 'COMPLETED'] }, taxAmount: { not: null }, ...(franchiseId ? { franchiseId } : {}), ...dateFilter },
-        _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
-      }),
-      prisma.purchaseReturn.aggregate({
-        where: { status: 'COMPLETED', taxAmount: { not: null }, ...(franchiseId ? { procurementOrder: { franchiseId } } : {}), ...dateFilter },
-        _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
-      })
+      creditNotesOf(books, dateFilter),
+      prisma.purchaseReturn.findMany({ where: debitNotesWhere(books, dateFilter), select: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true } }),
+      inwardFromHq(books, finalSaleWhere(dateFilter))
     ]);
+    const creditNoteAgg = { _sum: sumNotes(creditNotes.issued) };
+    // Input tax: vendors' bills and HQ's bills to the branch, less goods returned to either.
+    const debitNoteAgg = { _sum: sumNotes([...debitNotes, ...creditNotes.received]) };
+    const fromHq = sumNotes(inward);
+    purchasesAgg._sum = { subtotal: (purchasesAgg._sum.subtotal || 0) + fromHq.taxableValue, cgst: (purchasesAgg._sum.cgst || 0) + fromHq.cgst, sgst: (purchasesAgg._sum.sgst || 0) + fromHq.sgst, igst: (purchasesAgg._sum.igst || 0) + fromHq.igst };
+    const partyOf = await gstPartiesFor(orders);
 
     const sellerStates = await resolveSellerStatesFor(orders.map((o) => o.franchiseId));
 
@@ -6953,6 +6932,7 @@ export class FinanceService {
     let outputIgst = 0;
     let outputCgst = 0;
     let outputSgst = 0;
+    const unregisteredInterState = { taxableValue: 0, tax: 0 };
 
     orders.forEach(o => {
       outputTaxable += o.subTotal || 0;
@@ -6960,6 +6940,10 @@ export class FinanceService {
       outputTax += t;
       const split = splitGstAmount(t, o.stateOfSupply, sellerStates.get(o.franchiseId) ?? null);
       outputIgst += split.igst;
+      if (split.igst > 0 && !partyOf(o).gstin) {
+        unregisteredInterState.taxableValue += o.subTotal || 0;
+        unregisteredInterState.tax += split.igst;
+      }
       outputCgst += split.cgst;
       outputSgst += split.sgst;
     });
@@ -7002,11 +6986,11 @@ export class FinanceService {
           cess: 0
         }
       ],
-      interStateSupplies: outputIgst > 0 ? [
+      interStateSupplies: unregisteredInterState.tax > 0 ? [
         {
           description: 'Supplies made to Unregistered Persons',
-          taxableValue: Number(outputTaxable.toFixed(2)),
-          integratedTax: Number(outputIgst.toFixed(2))
+          taxableValue: Number(unregisteredInterState.taxableValue.toFixed(2)),
+          integratedTax: Number(unregisteredInterState.tax.toFixed(2))
         }
       ] : [],
       eligibleITC: {
@@ -7045,27 +7029,30 @@ export class FinanceService {
     const fyStart = new Date(startYear, 3, 1);
     const fyEnd = new Date(startYear + 1, 2, 31, 23, 59, 59);
 
-    const [orders, purchasesAgg, creditNoteAgg, debitNoteAgg] = await Promise.all([
+    const books = await gstBooks(franchiseId);
+    const yearFilter = { createdAt: { gte: fyStart, lte: fyEnd } };
+    const [orders, purchasesAgg, creditNotes, debitNotes, inward] = await Promise.all([
       prisma.order.findMany({
-        where: finalSaleWhere({ ...(franchiseId ? { franchiseId } : {}), createdAt: { gte: fyStart, lte: fyEnd } }),
-        select: { subTotal: true, taxAmount: true, stateOfSupply: true, franchiseId: true, customer: { select: { gstNumber: true } } }
+        where: finalSaleWhere({ ...saleBooks(books), ...yearFilter }),
+        select: { subTotal: true, taxAmount: true, stateOfSupply: true, franchiseId: true, partyType: true, partyId: true, customer: { select: { name: true, gstNumber: true } } }
       }),
       prisma.vendorInvoice.aggregate({
         where: {
-          procurementOrder: { ...(franchiseId ? { franchiseId } : {}), status: { not: 'CANCELLED' as any } },
+          procurementOrder: { ...books.orders, status: { not: 'CANCELLED' as any } },
           ...buildBillDateFilter(fyStart, fyEnd)
         },
         _sum: { subtotal: true, cgst: true, sgst: true, igst: true }
       }),
-      prisma.returnOrder.aggregate({
-        where: { status: { in: ['APPROVED', 'COMPLETED'] }, taxAmount: { not: null }, ...(franchiseId ? { franchiseId } : {}), createdAt: { gte: fyStart, lte: fyEnd } },
-        _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
-      }),
-      prisma.purchaseReturn.aggregate({
-        where: { status: 'COMPLETED', taxAmount: { not: null }, ...(franchiseId ? { procurementOrder: { franchiseId } } : {}), createdAt: { gte: fyStart, lte: fyEnd } },
-        _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
-      })
+      creditNotesOf(books, yearFilter),
+      prisma.purchaseReturn.findMany({ where: debitNotesWhere(books, yearFilter), select: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true } }),
+      inwardFromHq(books, finalSaleWhere(yearFilter))
     ]);
+    const creditNoteAgg = { _sum: sumNotes(creditNotes.issued) };
+    // Input tax: vendors' bills and HQ's bills to the branch, less goods returned to either.
+    const debitNoteAgg = { _sum: sumNotes([...debitNotes, ...creditNotes.received]) };
+    const fromHq = sumNotes(inward);
+    purchasesAgg._sum = { subtotal: (purchasesAgg._sum.subtotal || 0) + fromHq.taxableValue, cgst: (purchasesAgg._sum.cgst || 0) + fromHq.cgst, sgst: (purchasesAgg._sum.sgst || 0) + fromHq.sgst, igst: (purchasesAgg._sum.igst || 0) + fromHq.igst };
+    const partyOf = await gstPartiesFor(orders);
 
     const sellerStates = await resolveSellerStatesFor(orders.map((o) => o.franchiseId));
 
@@ -7074,7 +7061,7 @@ export class FinanceService {
     const b2b = { taxableValue: 0, cgst: 0, sgst: 0, igst: 0 };
     const b2c = { taxableValue: 0, cgst: 0, sgst: 0, igst: 0 };
     orders.forEach((o) => {
-      const isB2B = Boolean(o.customer?.gstNumber && o.customer.gstNumber.trim() !== '');
+      const isB2B = Boolean(partyOf(o).gstin);
       const bucket = isB2B ? b2b : b2c;
       bucket.taxableValue += o.subTotal || 0;
       const split = splitGstAmount(o.taxAmount || 0, o.stateOfSupply, sellerStates.get(o.franchiseId) ?? null);
@@ -7155,13 +7142,14 @@ export class FinanceService {
         ...(end ? { lte: end } : {})
       }
     } : {};
+    const books = await gstBooks(franchiseId);
     const partyId = extra?.partyId;
     const gstRate = extra?.gstRate !== undefined && extra?.gstRate !== '' ? Number(extra.gstRate) : undefined;
 
     const orders = await prisma.order.findMany({
       where: finalSaleWhere({
-        ...(franchiseId ? { franchiseId } : {}),
-        ...(partyId ? { customerId: partyId } : {}),
+        ...saleBooks(books),
+        ...(partyId ? { AND: [{ OR: [{ customerId: partyId }, { partyId }] }] } : {}),
         // Goods only — service lines belong to the SAC report, never HSN.
         orderItems: { some: { product: { productType: { not: 'SERVICE' } } } },
         ...dateFilter
@@ -7300,13 +7288,14 @@ export class FinanceService {
   static async getSacReportData(franchiseIdOrFilters?: any, startDateParam?: string | Date, endDateParam?: string | Date) {
     const { franchiseId, startDate, endDate, extra } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
     const dateFilter = buildCreatedAtFilter(startDate, endDate);
+    const books = await gstBooks(franchiseId);
     const partyId = extra?.partyId;
     const gstRate = extra?.gstRate !== undefined && extra?.gstRate !== '' ? Number(extra.gstRate) : undefined;
 
     const orders = await prisma.order.findMany({
       where: finalSaleWhere({
-        ...(franchiseId ? { franchiseId } : {}),
-        ...(partyId ? { customerId: partyId } : {}),
+        ...saleBooks(books),
+        ...(partyId ? { AND: [{ OR: [{ customerId: partyId }, { partyId }] }] } : {}),
         orderItems: { some: { product: { productType: 'SERVICE' } } },
         ...dateFilter
       }),
@@ -8095,16 +8084,16 @@ export class FinanceService {
     // that omits datasetType) still gets the original combined
     // customers+vendors dataset, unchanged.
     const includeReceivables = opts?.datasetType !== 'PAYABLE';
-    // Vendors are HQ's: a branch has no business with them.
-    const isBranch = !!franchiseId && franchiseId !== (await FranchiseService.getHqFranchiseOrNull())?.id;
-    const includeVendors = opts?.datasetType !== 'RECEIVABLE' && !requestedPartyType && !isBranch;
+    // HQ and each branch have their own vendors.
+    const vendorsOfBooks = franchiseId ? { franchiseId: franchiseId === (await FranchiseService.getHqFranchiseOrNull())?.id ? null : franchiseId } : {};
+    const includeVendors = opts?.datasetType !== 'RECEIVABLE' && !requestedPartyType;
 
     const [receivableRows, vendors] = await Promise.all([
       includeReceivables
         ? this.getPartyReceivables({ franchiseId, dateFilter, partyType: requestedPartyType })
         : Promise.resolve([]),
       includeVendors
-        ? prisma.vendor.findMany({ include: { ledgerEntries: { where: dateFilter } } })
+        ? prisma.vendor.findMany({ where: vendorsOfBooks, include: { ledgerEntries: { where: dateFilter } } })
         : Promise.resolve([])
     ]);
 

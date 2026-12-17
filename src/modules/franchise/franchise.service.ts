@@ -6,6 +6,7 @@ import { AuthService } from '../auth/auth.service';
 import { assertStrongPassword } from '../users/user.service';
 import { encryptField } from '../../lib/field-crypto';
 import { AppError } from '../../middleware/error.middleware';
+import { gstinConflict } from '../finance/gst-registration';
 import {
   FieldValidationError,
   maskAadhaar,
@@ -87,6 +88,8 @@ export class FranchiseService {
       const passwordError = validatePassword(adminUser?.password);
       if (passwordError) errors.password = passwordError;
       Object.assign(errors, gst.errors);
+      const taken = await gstinConflict(gst.data.gstNumber, 'new');
+      if (taken && !errors.gstNumber) errors.gstNumber = taken;
       if (Object.keys(errors).length) throw new FieldValidationError(errors);
 
       kycColumns = {

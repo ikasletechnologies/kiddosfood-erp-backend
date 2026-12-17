@@ -3,6 +3,7 @@ import prisma from '../../lib/prisma';
 import { splitGstAmount, resolveSellerState } from '../../utils/gst-tax.util';
 import { assertBranchMayBuy, VendorScope } from '../procurement/purchase-scope';
 import { AppError } from '../../middleware/error.middleware';
+import { FranchiseService } from '../franchise/franchise.service';
 import { purchaseLineTax } from '../procurement/purchase-tax';
 
 
@@ -174,7 +175,7 @@ export class VendorInvoiceService {
         const directPo = await tx.procurementOrder.create({
           data: {
             vendorId: data.vendorId,
-            franchiseId: owner.franchiseId,
+            franchiseId: owner.franchiseId ?? (await FranchiseService.getHqFranchiseOrNull())?.id ?? null,
             status: 'RECEIVED', // Direct purchase is already received
             totalAmount: data.amount,
             discountAmount: data.discountAmount || 0,

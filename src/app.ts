@@ -415,6 +415,7 @@ app.get('/api/reports/loan-statement', authenticate, authorizeRole(['SUPER_ADMIN
 app.post('/api/reports/loans/:id/transaction', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.addLoanTransaction);
 
 // Tax Reports
+app.get('/api/reports/gst-registrations', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getGstRegistrations);
 app.get('/api/reports/gst', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getGstReport);
 app.get('/api/reports/gstr1', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getGSTR1Report);
 app.get('/api/reports/gstr2', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getGSTR2Report);

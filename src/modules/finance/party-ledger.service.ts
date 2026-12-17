@@ -58,7 +58,7 @@ export interface PartyLedgerQuery {
   start?: Date;
   end?: Date;
   search?: string;
-  /** Franchise admins: only their own customers, dealers and franchise; no vendors. */
+  /** Franchise admins: only their own customers, dealers, vendors and franchise. */
   restrictToFranchiseId?: string | null;
 }
 
@@ -71,7 +71,7 @@ export class PartyLedgerService {
       prisma.dealer.findMany({ where: own ? { franchiseId: own } : {}, select: { id: true, name: true, phone: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
       // HQ is the company itself, not a party.
       prisma.franchise.findMany({ where: { isHQ: false, ...(own ? { id: own } : {}) }, select: { id: true, name: true, contactNum: true, location: true }, orderBy: { name: 'asc' } }),
-      own ? Promise.resolve([] as any[]) : prisma.vendor.findMany({ select: { id: true, name: true, contact: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
+      prisma.vendor.findMany({ where: own ? { franchiseId: own } : {}, select: { id: true, name: true, contact: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
     ]);
     return [
       ...franchises.map((f: any) => ({ id: f.id, partyType: 'FRANCHISE' as const, name: f.name, phone: f.contactNum ?? null, email: null, gstNumber: null, address: f.location ?? null })),

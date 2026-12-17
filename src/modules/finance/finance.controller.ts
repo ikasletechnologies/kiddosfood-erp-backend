@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { FinanceService } from './finance.service';
+import { gstRegistrations, gstReportFor } from './gst-registration';
 import { IsolationUtil } from '../../utils/isolation.util';
 import { LotPricingError } from '../sales/lot-pricing.service';
 import { PartyLedgerService, PARTY_TYPES } from './party-ledger.service';
@@ -193,31 +194,38 @@ export class FinanceController {
     }
   }
 
+  /** The GSTINs the user can draw returns for (HQ: all of them, plus the management total). */
+  static async getGstRegistrations(req: Request, res: Response) {
+    try {
+      res.json(await gstRegistrations((req as any).user));
+    } catch (error: any) {
+      res.status(error.statusCode || 500).json({ error: error.message });
+    }
+  }
+
   static async getGstReport(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate } = req.query;
 
       const report = await FinanceService.getGstReportData(franchiseId, startDate as string, endDate as string);
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async getGstRateReport(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate } = req.query;
 
       const report = await FinanceService.getGstRateReportData(franchiseId, startDate as string, endDate as string);
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
@@ -1074,78 +1082,72 @@ export class FinanceController {
   static async getGSTR1Report(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate, partyId, gstRate } = req.query;
       const report = await FinanceService.getGSTR1Data({ franchiseId, startDate, endDate, partyId, gstRate });
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async getGSTR2Report(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate, partyId, gstRate } = req.query;
       const report = await FinanceService.getGSTR2Data({ franchiseId, startDate, endDate, partyId, gstRate });
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async getGSTR3BReport(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate } = req.query;
       const report = await FinanceService.getGSTR3BData(franchiseId, startDate as string, endDate as string);
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async getGSTR9Report(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { financialYear } = req.query;
       const report = await FinanceService.getGSTR9Data(franchiseId, financialYear as string);
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async getHsnSummaryReport(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate, partyId, gstRate } = req.query;
       const report = await FinanceService.getHsnSummaryData({ franchiseId, startDate, endDate, partyId, gstRate });
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async getSacReport(req: Request, res: Response) {
     try {
       const user = (req as any).user;
-      const franchiseFilter = IsolationUtil.getFranchiseFilter(user);
-      const franchiseId = franchiseFilter.franchiseId || (req.query.franchiseId as string);
+      const franchiseId = gstReportFor(user, req.query.franchiseId);
       const { startDate, endDate, partyId, gstRate } = req.query;
       const report = await FinanceService.getSacReportData({ franchiseId, startDate, endDate, partyId, gstRate });
       res.json(report);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
