@@ -30,13 +30,20 @@ after(async () => { await srv?.close(); });
 
 test('1. production, recipes and receiving stock against a PO are HQ only', async () => {
   const id = uid();
-  for (const url of ['/api/production/history', '/api/production/batches', '/api/production/batches-all', '/api/production/batches-pending-qc', '/api/production/packagings', '/api/production/cartons', '/api/production/costing-settings', '/api/production/recalls', `/api/production/${id}`, '/api/recipes']) {
+  for (const url of ['/api/production/history', '/api/production/batches-all', '/api/production/batches-pending-qc', '/api/production/packagings', '/api/production/cartons', '/api/production/costing-settings', '/api/production/recalls', `/api/production/${id}`, '/api/recipes']) {
     assert.equal((await api('GET', url, faA)).status, 403, url);
   }
   for (const url of [`/api/grn/from-po/${id}`, '/api/purchase/requisitions', '/api/production/batch', `/api/production/batches/${id}/recall/block-sales`]) {
     assert.equal((await api('POST', url, faA, {})).status, 403, url);
   }
   ok(await api('GET', '/api/production/history', sa));
+  // The branch's own lots and expiry dates stay readable, without HQ's recipe.
+  const product = await prisma.product.create({ data: { name: `Pack ${uid()}`, sku: `FG-${uid().toUpperCase()}`, basePrice: 100, productType: 'FINISHED_GOOD', category: 'FINISHED_GOOD' } });
+  const lot = (franchiseId: string) => prisma.productBatch.create({ data: { batchCode: `B-${uid()}`, productId: product.id, franchiseId, quantity: 5, expiryDate: new Date('2028-01-01') } as any });
+  const own = await lot(A.id);
+  await lot(B.id);
+  const seen = ok(await api('GET', '/api/production/batches', faA));
+  assert.deepEqual(seen.map((b: any) => [b.id, b.production]), [[own.id, null]]);
 });
 
 test('2. a branch can write stock down but never up', async () => {

@@ -242,7 +242,8 @@ app.get('/api/production/batches/:id/cost-summary', authenticate, authorizeRole(
 app.post('/api/production/batches/:id/packaging-cost-preview', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.previewPackagingCost);
 app.get('/api/production/packaging/sku-check', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.checkPackagingSku);
 app.post('/api/production/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.approveBatch);
-app.get('/api/production/batches', authenticate, authorizeRole(['SUPER_ADMIN']), async (req, res) => {
+// Also the lot/expiry list of a branch's own received stock, so branches may read it.
+app.get('/api/production/batches', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res) => {
   try {
     const { ProductionService } = await import('./modules/production/production.service');
     const user = (req as any).user;
@@ -253,7 +254,8 @@ app.get('/api/production/batches', authenticate, authorizeRole(['SUPER_ADMIN']),
       req.query.productId as string | undefined,
       targetFranchiseId
     );
-    res.json(batches);
+    // How it was produced (recipe, materials, cost) stays with HQ.
+    res.json(user.role === 'SUPER_ADMIN' ? batches : batches.map(({ production, ...b }: any) => ({ ...b, production: production ? { expiryDate: production.expiryDate } : null })));
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 app.get('/api/production/batches-all', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getAllBatches);
