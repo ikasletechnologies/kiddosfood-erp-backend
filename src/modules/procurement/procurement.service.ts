@@ -10,7 +10,7 @@ import { AccountService } from '../finance/account.service';
 import { computeGstFromRate, resolveSellerState } from '../../utils/gst-tax.util';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
-import { assertBranchMayBuy, assertSameBooks, branchIdOf, branchMaterial, FINISHED_GOODS_FROM_HQ, VendorScope } from './purchase-scope';
+import { assertBranchMayBuy, assertNoProductLine, assertSameBooks, branchIdOf, branchMaterial, FINISHED_GOODS_FROM_HQ, VendorScope } from './purchase-scope';
 import { assertAdvanceMatchesTerms, normalizeAdvancePayment, normalizePaymentTerms } from './po-payment-terms';
 
 /** Statuses in which a PO has had no receipt/billing effect and may be cancelled (audit C-05). */
@@ -756,7 +756,7 @@ export class ProcurementService {
         ? await prisma.inventoryItem.findUnique({ where: { id: item.inventoryItemId } })
         : null;
 
-      if (branchId && (item.productId || item.isBulk)) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
+      if (branchId) await assertNoProductLine(prisma, item);
 
       // If item was selected by Product ID (e.g. bulk catalog product or uncatalogued FG variant)
       if (!inventoryItem && item.productId) {
@@ -1154,7 +1154,7 @@ export class ProcurementService {
             ? await tx.inventoryItem.findUnique({ where: { id: item.inventoryItemId } })
             : null;
 
-          if (branchId && (item.productId || item.isBulk)) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
+          if (branchId) await assertNoProductLine(tx, item);
           if (!inventoryItem && item.productId) {
             const prod = await tx.product.findUnique({ where: { id: item.productId } });
             if (prod) {

@@ -164,6 +164,7 @@ test('5. a branch cannot buy finished products by any route', async () => {
     await refused('POST', '/api/purchase-orders', order(a, { purchaseType: 'FINISHED_GOOD', items: [{ ...line, inventoryItemId: fg.id }] }), user);
     await refused('POST', '/api/purchase-orders', order(a, { purchaseType: 'FINISHED_GOOD', items: [{ ...line, productId: product.id }] }), user);
     await refused('POST', '/api/purchase-orders', order(a, { items: [{ ...line, productId: product.id, isBulk: true }] }), user);
+    await refused('POST', '/api/purchase-orders', order(a, { items: [{ ...line, inventoryItemId: a.material.id, productId: product.id }] }), user);
     await refused('POST', '/api/vendor-invoices', { vendorId: a.vendor.id, amount: 10, items: [{ itemName: name.toUpperCase(), quantity: 1, price: 10 }] }, user);
     await refused('POST', '/api/vendor-invoices', { vendorId: a.vendor.id, amount: 10, items: [{ inventoryItemId: fg.id, quantity: 1, price: 10 }] }, user);
   }
@@ -177,7 +178,10 @@ test('5. a branch cannot buy finished products by any route', async () => {
   await refused('POST', '/api/inventory/stock-in', { itemId: fg.id, quantity: 5, unit: 'PC' }, sa);
 
   // An order edited into one, or pointed at one behind the API's back, is refused too.
-  const po = ok(await api('POST', '/api/purchase-orders', a.user, order(a)), 201);
+  // The order form sends the material's id as productId too.
+  const formLines = { items: [{ ...line, unit: 'KG', inventoryItemId: a.material.id, productId: a.material.id, isBulk: false }] };
+  const po = ok(await api('POST', '/api/purchase-orders', a.user, order(a, formLines)), 201);
+  ok(await api('PATCH', `/api/purchase-orders/${po.id}`, a.user, formLines));
   await refused('PATCH', `/api/purchase-orders/${po.id}`, { items: [{ ...line, inventoryItemId: fg.id }] });
   await refused('PATCH', `/api/purchase-orders/${po.id}`, { purchaseType: 'FINISHED_GOOD' });
   await prisma.procurementOrderItem.updateMany({ where: { procurementOrderId: po.id } as any, data: { inventoryItemId: fg.id, itemName: name, unit: 'PC' } }).catch(() => prisma.procurementOrderItem.updateMany({ where: { poId: po.id } as any, data: { inventoryItemId: fg.id, itemName: name, unit: 'PC' } }));
@@ -211,6 +215,15 @@ test('7. two branches may use the same vendor bill number; one vendor may not', 
   assert.equal(po.franchiseId, a.franchise.id);
 });
 
+test('9. a branch\'s payment list has its own vendor payments and no other\'s', async () => {
+  for (const x of [a, b]) {
+    const listed = ok(await api('GET', '/api/accounting/payments', x.user));
+    const paid = listed.payments.filter((p: any) => p.entityType === 'VENDOR');
+    assert.ok(paid.length > 0);
+    assert.ok(paid.every((p: any) => p.entityId === x.vendor.id), JSON.stringify(paid.map((p: any) => p.entityId)));
+  }
+});
+
 test('8. HQ\'s branch filter: hq, one branch, all', async () => {
   const has = (rows: any[], x: any) => rows.some(r => r.id === x.id);
   for (const url of ['/api/raw-materials', '/api/accounts']) {
@@ -231,4 +244,7 @@ test('8. HQ\'s branch filter: hq, one branch, all', async () => {
   assert.deepEqual(await bought(`?franchiseId=${a.franchise.id}&limit=1000`), [false, true, false]);
   assert.deepEqual(await bought('?franchiseId=all&limit=1000'), [true, true, true]);
   assert.deepEqual(await bought('?franchiseId=all&limit=1000', a.user), [false, true, false]);
+  for (const r of ['sales', 'daybook', 'transactions', 'bill-wise-profit', 'all-parties', 'party-profit-loss', 'party-by-item', 'sale-purchase-by-party', 'sale-purchase-by-party-group', 'party-ledger']) {
+    for (const f of ['hq', 'all', a.franchise.id]) ok(await api('GET', `/api/reports/${r}?franchiseId=${f}&startDate=2026-01-01&endDate=2030-01-01`, sa));
+  }
 });

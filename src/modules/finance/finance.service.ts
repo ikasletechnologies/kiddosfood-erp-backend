@@ -1336,6 +1336,10 @@ export class FinanceService {
     const flowWhere = opts.type === 'INFLOW'
       ? { OR: [{ entityType: null }, { entityType: { not: 'VENDOR' } }] }
       : opts.type === 'OUTFLOW' ? { entityType: 'VENDOR' } : null;
+    // What a branch paid its own vendors belongs to no sales order.
+    const vendorIds = franchiseId && opts.type !== 'INFLOW'
+      ? (await prisma.vendor.findMany({ where: (await gstBooks(franchiseId)).vendors, select: { id: true } })).map(v => v.id)
+      : [];
 
     const payments = await prisma.payment.findMany({
       where: {
@@ -1349,6 +1353,7 @@ export class FinanceService {
           OR: [
             { order: { franchiseId } },
             { allocations: { some: { invoice: { order: { franchiseId } } } } },
+            { entityType: 'VENDOR', entityId: { in: vendorIds } },
           ],
         } : {}),
       },
@@ -3364,7 +3369,7 @@ export class FinanceService {
     };
 
     const whereClause: any = {
-      AND: [(await gstBooks(filters.franchiseId)).orders],
+      ...(filters.franchiseId ? { franchiseId: filters.franchiseId } : {}),
       ...((start || end) ? { createdAt: dateQuery } : {}),
       ...(filters.customerId ? { customerId: filters.customerId } : {}),
       ...(filters.paymentStatus ? { paymentStatus: filters.paymentStatus as any } : {})

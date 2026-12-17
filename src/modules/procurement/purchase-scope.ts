@@ -55,6 +55,12 @@ export async function assertBranchMayBuy(db: any, item: { name?: string | null; 
   if (sameSku || !material) throw new AppError(`"${name || sku}" is a finished product. ${FINISHED_GOODS_FROM_HQ}`, 400);
 }
 
+/** Refuses an order line that names a catalogue product. The order form repeats the material's own id as `productId`: that is none. */
+export async function assertNoProductLine(db: any, line: { productId?: string | null; isBulk?: boolean; inventoryItemId?: string | null }) {
+  const product = line.productId ? await db.product.findUnique({ where: { id: line.productId }, select: { id: true } }) : null;
+  if (line.isBulk || product || (line.productId && !line.inventoryItemId)) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
+}
+
 /**
  * The branch's own stock record for a material on its order. A material picked
  * from HQ's list is copied (name, unit, HSN, tax rate; not HQ's cost or stock),
