@@ -135,12 +135,8 @@ export class GRNController {
     }
   }
 
-  static async recordInspection(req: Request, res: Response) {
-    try {
-      const data = await InspectionService.recordInspection(req.body);
-      res.json(data);
-    } catch (error: any) {
-      res.status(400).json({ error: error.message });
-    }
+  /** Closed: it changed the quantity of a lot already in stock and added the stock a second time. */
+  static async recordInspection(_req: Request, res: Response) {
+    res.status(410).json({ error: 'Enter accepted and rejected quantities on the GRN itself. Send back goods already in stock with a Purchase Return.' });
   }
 }

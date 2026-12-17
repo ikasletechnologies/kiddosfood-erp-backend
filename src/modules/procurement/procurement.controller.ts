@@ -129,7 +129,7 @@ export class ProcurementController {
         return res.status(403).json({ error: 'Forbidden: Access denied to update this purchase order' });
       }
 
-      const updatedPo = await ProcurementService.updatePO(req.params.id, req.body);
+      const updatedPo = await ProcurementService.updatePO(req.params.id, req.body, actorFromUser(user));
       res.json(updatedPo);
     } catch (error: any) {
       res.status(error.statusCode || 400).json({ error: error.message });
@@ -138,7 +138,7 @@ export class ProcurementController {
 
   static async approvePO(req: Request, res: Response) {
     try {
-      const po = await ProcurementService.approvePO(req.params.id);
+      const po = await ProcurementService.approvePO(req.params.id, actorFromUser((req as any).user));
       res.json(po);
     } catch (error: any) {
       res.status(error.statusCode || 400).json({ error: error.message });
@@ -148,7 +148,7 @@ export class ProcurementController {
   static async updatePOStatus(req: Request, res: Response) {
     try {
       const { status } = req.body;
-      const po = await ProcurementService.updatePOStatus(req.params.id, status);
+      const po = await ProcurementService.updatePOStatus(req.params.id, status, actorFromUser((req as any).user));
       res.json(po);
     } catch (error: any) {
       res.status(error.statusCode || 400).json({ error: error.message });
@@ -214,7 +214,7 @@ export class ProcurementController {
    */
   static async applyAdvance(req: Request, res: Response) {
     try {
-      const po = await ProcurementService.applyAdvanceToPO(req.params.id);
+      const po = await ProcurementService.applyAdvanceToPO(req.params.id, actorFromUser((req as any).user));
       res.json(po);
     } catch (error: any) {
       res.status(error.statusCode || 400).json({ error: error.message });
@@ -276,7 +276,7 @@ export class ProcurementController {
 
   static async recordPayment(req: Request, res: Response) {
     try {
-      const data = await ProcurementService.recordPayment(req.params.id, req.body);
+      const data = await ProcurementService.recordPayment(req.params.id, req.body, actorFromUser((req as any).user));
       res.json(data);
     } catch (error: any) {
       res.status(error.statusCode || 400).json({ error: error.message });
@@ -285,8 +285,8 @@ export class ProcurementController {
 
   static async recordAdjustment(req: Request, res: Response) {
     try {
-      const { amount, type, note, referenceType } = req.body;
-      const data = await ProcurementService.recordAdjustment(req.params.id, amount, type, note, referenceType);
+      const { amount, type, note } = req.body || {};
+      const data = await ProcurementService.recordAdjustment(req.params.id, amount, type, note, actorFromUser((req as any).user));
       res.json(data);
     } catch (error: any) {
       res.status(error.statusCode || 500).json({ error: error.message });

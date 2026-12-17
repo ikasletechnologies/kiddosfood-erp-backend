@@ -2,10 +2,29 @@ import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { splitGstAmount, resolveSellerState } from '../../utils/gst-tax.util';
 import { assertBranchMayBuy, VendorScope } from '../procurement/purchase-scope';
+import { purchaseBusinessDate } from '../procurement/purchase-dates';
+import { billOutstanding, lockVendor, postVendorLedger, returnedByBill, syncVendorSettlement } from '../procurement/vendor-settlement';
+import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
 import { FranchiseService } from '../franchise/franchise.service';
 import { purchaseLineTax } from '../procurement/purchase-tax';
 
+/** The same amount from the same vendor within this many days may be one purchase entered twice. */
+const DUPLICATE_WINDOW_DAYS = 90;
+
+/** The vendor's bill number as typed, or undefined when none was given. */
+function billNumberOf(value: unknown): string | undefined {
+  const number = typeof value === 'string' ? value.trim().replace(/\s+/g, ' ') : '';
+  return number && number.toUpperCase() !== 'AUTO' ? number : undefined;
+}
+
+function billDateOf(value: unknown): Date | undefined {
+  if (value === undefined || value === null || value === '') return undefined;
+  const date = new Date(value as any);
+  if (isNaN(date.getTime())) throw new AppError('Invalid bill date.', 400);
+  if (purchaseBusinessDate(date) > purchaseBusinessDate()) throw new AppError('Bill date cannot be in the future.', 400);
+  return date;
+}
 
 export class VendorInvoiceService {
   /**
@@ -122,13 +141,14 @@ export class VendorInvoiceService {
     });
 
     // Outstanding = gross amount - advance already applied - cash/bank
-    // payments already recorded. This is what "Make Payment" should default
+    // payments already recorded - goods sent back. This is what "Make Payment" should default
     // to, not the invoice's raw gross `amount` (which ignores any advance
     // or partial payment already settled against it).
+    const returned = await returnedByBill(prisma, params.vendorId ? { vendorId: params.vendorId, vendor: scope } : { vendor: scope });
     return invoices.map((inv: any) => {
       const paidAmount = (inv.payments || []).reduce((s: number, p: any) => s + (p.paidAmount || 0), 0);
-      const outstanding = Math.max(0, Number((inv.amount - (inv.advanceApplied || 0) - paidAmount).toFixed(2)));
-      return { ...inv, paidAmount, outstanding };
+      const returnedAmount = returned.get(inv.id) || 0;
+      return { ...inv, paidAmount, returnedAmount, outstanding: billOutstanding(inv, paidAmount, returnedAmount) };
     });
   }
 
@@ -148,9 +168,17 @@ export class VendorInvoiceService {
     items?: any[];
     billDate?: string;
     paymentType?: string;
-  }) {
+    /** The user has seen the "may be the same purchase" warning and wants this bill anyway. */
+    confirmDuplicate?: boolean;
+  }, actor?: AuditActor) {
+    const invoiceNumber = billNumberOf(data.invoiceNumber);
+    const billDate = billDateOf(data.billDate);
     return prisma.$transaction(async (tx) => {
+      if (!(await lockVendor(tx, data.vendorId))) throw new AppError('Vendor not found.', 404);
       let actualPoId = data.poId;
+      // A bill needs the delivery it is for: billing an order as a whole, on
+      // top of the bill its GRN already made, charged the same goods twice.
+      if (data.poId && !data.grnId) data = { ...data, grnId: await this.receiptToBill(tx, data.poId) };
       if (data.grnId) {
         const source = await tx.goodsReceipt.findUnique({where:{id:data.grnId},select:{poId:true,status:true}});
         if (!source || source.status !== 'COMPLETED') throw new Error('Purchase Bills require a confirmed GRN.');
@@ -162,6 +190,13 @@ export class VendorInvoiceService {
       if (!actualPoId) {
         const owner = await tx.vendor.findUnique({ where: { id: data.vendorId }, select: { franchiseId: true } });
         if (!owner) throw new AppError('Vendor not found.', 404);
+        if (!(Number(data.amount) > 0)) throw new AppError('Bill amount must be greater than zero.', 400);
+        // The goods value, when only the total was sent.
+        if (data.subtotal == null) {
+          const tax = data.taxAmount ?? ((data.cgst || 0) + (data.sgst || 0) + (data.igst || 0));
+          data = { ...data, subtotal: Number((data.amount - tax + (data.discountAmount || 0) - (data.freightCost || 0)).toFixed(2)) };
+        }
+        if (!data.confirmDuplicate) await this.assertNotReceivedAlready(tx, data.vendorId, Number(data.amount));
         if (owner.franchiseId) {
           for (const line of data.items || []) {
             const listed = line?.inventoryItemId || line?.materialId;
@@ -264,15 +299,16 @@ export class VendorInvoiceService {
         });
 
         if (existingInvoices.length > 0) {
-          // Find existing PENDING invoice to update instead of creating a duplicate
-          const targetInvoice = existingInvoices.find((inv: any) => inv.status === 'PENDING') || existingInvoices[0];
-
           if (existingInvoices.length > 1) throw new Error('Multiple bills already reference this GRN. Review original records before making an audited correction.');
+          const targetInvoice = existingInvoices[0];
+          if (invoiceNumber) await this.assertNumberFree(tx, data.vendorId, invoiceNumber, targetInvoice.id);
           const recognised = await tx.vendorLedger.count({ where: { invoiceId: targetInvoice.id, referenceType: 'PURCHASE' } });
           if (recognised || targetInvoice.status !== 'PENDING') {
             const changed = Math.abs(targetInvoice.amount-finalAmount)>0.011 || Math.abs((targetInvoice.taxAmount ?? 0)-finalTaxAmount)>0.011;
             if (changed) throw new Error('This Purchase Bill is already posted. Tax or amount changes require an authorised, audited correction.');
-            return tx.vendorInvoice.findUnique({ where:{id:targetInvoice.id}, include:{vendor:true,procurementOrder:true,grn:true} });
+            // Posting the GRN made this bill with a number of our own. The
+            // vendor's number and date may still be filled in: no money changes.
+            return this.saveVendorDetails(tx, targetInvoice, { invoiceNumber, billDate, paymentType: data.paymentType }, actor);
           }
 
           await tx.vendorInvoice.update({
@@ -280,7 +316,7 @@ export class VendorInvoiceService {
             data: {
               vendorId: data.vendorId,
               poId: actualPoId || targetInvoice.poId,
-              invoiceNumber: data.invoiceNumber || targetInvoice.invoiceNumber,
+              invoiceNumber: invoiceNumber || targetInvoice.invoiceNumber,
               amount: finalAmount,
               subtotal: finalSubtotal,
               taxAmount: finalTaxAmount,
@@ -290,7 +326,7 @@ export class VendorInvoiceService {
               discountAmount: finalDiscountAmount,
               freightCost: finalFreightCost,
               warehouseId: commercials?.warehouseId,
-              billDate: data.billDate ? new Date(data.billDate) : undefined,
+              billDate,
               // Preserve the existing value when the caller doesn't send one
               // (rather than resetting to the CASH default), same as every
               // other field above that falls back to targetInvoice's own value.
@@ -302,12 +338,13 @@ export class VendorInvoiceService {
       }
 
       if (!invoiceId!) {
+        if (invoiceNumber) await this.assertNumberFree(tx, data.vendorId, invoiceNumber);
         const created = await tx.vendorInvoice.create({
           data: {
             vendorId: data.vendorId,
             poId: actualPoId,
             grnId: data.grnId || null,
-            invoiceNumber: data.invoiceNumber || `BILL-${Date.now().toString().slice(-6)}`,
+            invoiceNumber: invoiceNumber || `BILL-${Date.now().toString().slice(-6)}`,
             amount: finalAmount,
             subtotal: finalSubtotal,
             taxAmount: finalTaxAmount,
@@ -318,51 +355,110 @@ export class VendorInvoiceService {
             freightCost: finalFreightCost,
             warehouseId: commercials?.warehouseId,
             status: 'PENDING',
-            billDate: data.billDate ? new Date(data.billDate) : new Date(),
+            billDate: billDate || new Date(),
             paymentType: data.paymentType || 'CASH',
           }
         });
         invoiceId = created.id;
+        await writeAuditLog(tx, {
+          module: 'PURCHASE_BILL', action: 'CREATED', recordId: created.id,
+          newValue: { invoiceNumber: created.invoiceNumber, vendorId: created.vendorId, poId: actualPoId, grnId: data.grnId || null, amount: finalAmount, duplicateConfirmed: Boolean(data.confirmDuplicate) },
+          actor
+        });
       }
 
       // Recognize the liability the moment the bill exists — see
       // recognizeLiability's comment for why this can't wait behind a
       // manual "approve" step the UI never exposes.
       return this.recognizeLiability(tx, invoiceId);
+    }, { maxWait: 10000, timeout: 30000 });
+  }
+
+  /** The posted GRN a bill on this order is for. Refuses when there is none, or more than one to choose from. */
+  private static async receiptToBill(tx: any, poId: string): Promise<string> {
+    const receipts = await tx.goodsReceipt.findMany({
+      where: { poId, status: 'COMPLETED' }, select: { id: true, grnNumber: true, invoices: { select: { invoiceNumber: true } } }, orderBy: { createdAt: 'asc' },
     });
+    if (!receipts.length) throw new AppError('No goods have been received on this Purchase Order. Post a GRN first: the GRN makes the bill.', 409);
+    const open = receipts.filter((r: any) => !r.invoices.length);
+    if (open.length === 1) return open[0].id;
+    if (!open.length && receipts.length === 1) return receipts[0].id; // its own bill: number and date can be filled in
+    const list = (open.length ? open : receipts).map((r: any) => `${r.grnNumber || r.id.slice(0, 8)}${r.invoices[0] ? ` (${r.invoices[0].invoiceNumber})` : ''}`).join(', ');
+    throw new AppError(open.length
+      ? `This Purchase Order has ${open.length} receipts without a bill: ${list}. Choose the GRN this bill is for.`
+      : `Every receipt on this Purchase Order already has a bill: ${list}. Choose the GRN to enter the vendor's bill number on it.`, 409);
+  }
+
+  /** "INV-1" and " inv-1" are one number. */
+  private static async assertNumberFree(tx: any, vendorId: string, number: string, exceptId = '') {
+    const same: any[] = await tx.$queryRaw`SELECT "invoiceNumber" FROM "VendorInvoice" WHERE "vendorId" = ${vendorId} AND id <> ${exceptId} AND lower(btrim("invoiceNumber")) = lower(${number}) LIMIT 1`;
+    if (same.length) throw new AppError(`Bill number ${same[0].invoiceNumber} is already entered for this vendor.`, 409);
+  }
+
+  /** A bill typed by hand for goods that came in on a GRN would charge them twice. */
+  private static async assertNotReceivedAlready(tx: any, vendorId: string, amount: number) {
+    const since = new Date(Date.now() - DUPLICATE_WINDOW_DAYS * 24 * 60 * 60 * 1000);
+    const same = await tx.vendorInvoice.findFirst({
+      where: { vendorId, grnId: { not: null }, createdAt: { gte: since }, amount: { gte: amount - 1, lte: amount + 1 } }, // a rounded total is the same purchase
+      select: { invoiceNumber: true, grn: { select: { grnNumber: true } } }, orderBy: { createdAt: 'desc' },
+    });
+    if (!same) return;
+    throw Object.assign(new AppError(`This vendor already has bill ${same.invoiceNumber} for the same amount, made from ${same.grn?.grnNumber || 'a GRN'}. It may be the same purchase.`, 409), { code: 'POSSIBLE_DUPLICATE_BILL' });
+  }
+
+  /** Number, date and terms of a bill already in the ledger. Its amounts never change here. */
+  private static async saveVendorDetails(tx: any, bill: any, next: { invoiceNumber?: string; billDate?: Date; paymentType?: string }, actor?: AuditActor) {
+    const data: any = {};
+    if (next.invoiceNumber && next.invoiceNumber !== bill.invoiceNumber) data.invoiceNumber = next.invoiceNumber;
+    if (next.billDate && next.billDate.getTime() !== bill.billDate?.getTime()) data.billDate = next.billDate;
+    if (next.paymentType && next.paymentType !== bill.paymentType) data.paymentType = next.paymentType;
+    const include = { vendor: true, procurementOrder: true, grn: true };
+    if (!Object.keys(data).length) return tx.vendorInvoice.findUnique({ where: { id: bill.id }, include });
+    const saved = await tx.vendorInvoice.update({ where: { id: bill.id }, data, include });
+    if (data.invoiceNumber) {
+      await tx.vendorLedger.updateMany({ where: { invoiceId: bill.id, referenceType: 'PURCHASE' }, data: { referenceId: data.invoiceNumber, note: `Purchase Bill #${data.invoiceNumber} — Liability Recognized` } });
+      if (bill.grnId) await tx.inventoryBatch.updateMany({ where: { billNumber: bill.invoiceNumber, goodsReceiptItem: { grnId: bill.grnId } }, data: { billNumber: data.invoiceNumber } });
+    }
+    await writeAuditLog(tx, {
+      module: 'PURCHASE_BILL', action: 'VENDOR_DETAILS_UPDATED', recordId: bill.id,
+      oldValue: { invoiceNumber: bill.invoiceNumber, billDate: bill.billDate, paymentType: bill.paymentType }, newValue: data, actor
+    });
+    return saved;
   }
 
   /**
-   * Run strict 3-way matching: 
-   * 1. PO Price vs Invoice Price
-   * 2. GRN Accepted Qty vs Invoice Billed Qty
+   * Three-way match: the bill against what its GRN accepted at the order's
+   * prices and tax, with the order's discount and freight in proportion. A
+   * price changed at receipt is a mismatch, because the order says otherwise.
+   * A paid bill keeps its status; the result is in `matchResult`.
    */
-  static async match(invoiceId: string) {
-    const invoice = await prisma.vendorInvoice.findUnique({
-      where: { id: invoiceId },
-      include: {
-        procurementOrder: { include: { poItems: true } },
-        grn: { include: { items: { include: { inspection: true } } } }
+  static async match(invoiceId: string, actor?: AuditActor) {
+    return prisma.$transaction(async (tx) => {
+      const invoice = await tx.vendorInvoice.findUnique({
+        where: { id: invoiceId },
+        include: { vendor: true, procurementOrder: { include: { poItems: true } }, grn: { include: { items: true } } }
+      });
+      if (!invoice) throw new AppError('Bill not found', 404);
+      if (!invoice.grn) throw new AppError('This bill has no GRN to compare it with.', 409);
+      const po = invoice.procurementOrder;
+      const lineOf = (item: any) => po.poItems.find(p => p.id === item.poItemId) || po.poItems.find(p => p.inventoryItemId === item.materialId);
+      const atOrderPrice = invoice.grn.items.map(item => ({ ...item, price: lineOf(item)?.price ?? item.price }));
+      const expected = this.computeCommercialsFromPO(po, atOrderPrice, invoice.vendor.state, await resolveSellerState(po.franchiseId));
+      const differences: string[] = [];
+      for (const item of invoice.grn.items) {
+        const line = lineOf(item);
+        if (!line) differences.push(`A received item is not on the Purchase Order.`);
+        else if (item.acceptedQty > 0 && Math.abs(item.price - line.price) > 0.005) differences.push(`${line.itemName || 'Item'}: received at ₹${item.price}, ordered at ₹${line.price}.`);
       }
-    });
-    if (!invoice) throw new Error('Invoice not found');
-
-    const poValue = invoice.procurementOrder?.totalAmount ?? 0;
-    
-    // Sum up the value of goods that actually passed QC
-    const acceptedGrnValue = invoice.grn?.items.reduce((s, i) => s + (i.acceptedQty * i.price), 0) ?? 0;
-    const invoiceAmount = invoice.amount;
-
-    // Strict Match Rules
-    const priceMismatch = Math.abs(invoiceAmount - poValue) > (poValue * 0.01);
-    const qtyMismatch = Math.abs(invoiceAmount - acceptedGrnValue) > (acceptedGrnValue * 0.01);
-
-    const isMatched = !priceMismatch && !qtyMismatch;
-
-    return prisma.vendorInvoice.update({
-      where: { id: invoiceId },
-      data: { status: isMatched ? 'MATCHED' : 'MISMATCH' },
-      include: { vendor: true, procurementOrder: true, grn: true }
+      const near = (a: number | null, b: number) => Math.abs((a || 0) - b) <= 1;
+      if (!near(invoice.amount, expected.amount)) differences.push(`Bill total ₹${invoice.amount}, expected ₹${expected.amount}.`);
+      else if (!near(invoice.taxAmount, expected.taxAmount)) differences.push(`Bill tax ₹${invoice.taxAmount || 0}, expected ₹${expected.taxAmount}.`);
+      const matchResult = { status: differences.length ? 'MISMATCH' : 'MATCHED', expectedAmount: expected.amount, differences };
+      const { procurementOrder: _order, grn: _grn, ...bill } = invoice;
+      if (invoice.status === 'PAID') return { ...bill, matchResult };
+      const saved = await tx.vendorInvoice.update({ where: { id: invoiceId }, data: { status: matchResult.status as any }, include: { vendor: true, procurementOrder: true, grn: true } });
+      await writeAuditLog(tx, { module: 'PURCHASE_BILL', action: 'MATCHED', recordId: invoiceId, oldValue: { status: invoice.status }, newValue: matchResult, actor });
+      return { ...saved, matchResult };
     });
   }
 
@@ -400,69 +496,23 @@ export class VendorInvoiceService {
     });
     if (alreadyRecognized) return invoice;
 
-    // 1. Recognize Liability (CREDIT in Vendor Ledger)
-    const lastEntry = await tx.vendorLedger.findFirst({
-      where: { vendorId: invoice.vendorId },
-      orderBy: { createdAt: 'desc' }
-    });
-    const currentBalance = lastEntry ? lastEntry.balanceAfterTransaction : 0;
-    const nextBalance = currentBalance + invoice.amount;
-
-    await tx.vendorLedger.create({
-      data: {
-        vendorId: invoice.vendorId,
-        type: 'CREDIT',
-        amount: invoice.amount,
-        balanceAfterTransaction: nextBalance,
-        sourceModule: 'FINANCE',
-        referenceType: 'PURCHASE',
-        referenceId: invoice.invoiceNumber,
-        invoiceId: invoice.id,
-        paymentMode: 'CASH',
-        note: `Purchase Bill #${invoice.invoiceNumber} — Liability Recognized`
-      }
+    await lockVendor(tx, invoice.vendorId);
+    await postVendorLedger(tx, {
+      vendorId: invoice.vendorId,
+      type: 'CREDIT',
+      amount: invoice.amount,
+      sourceModule: 'FINANCE',
+      referenceType: 'PURCHASE',
+      referenceId: invoice.invoiceNumber,
+      invoiceId: invoice.id,
+      note: `Purchase Bill #${invoice.invoiceNumber} — Liability Recognized`
     });
 
-    // 2. Advance is already IN the ledger as the original DEBIT/ADVANCE
-    // entry from whenever it was paid to the vendor — it doesn't need a
-    // second "settlement" entry to take effect: summing that existing
-    // DEBIT against the CREDIT just written above already nets the
-    // balance down to the correct payable-net-of-advance figure. Writing
-    // a further DEBIT here (an earlier version of this fix did) would
-    // count the same ₹ of advance as two separate outflows.
-    //
-    // `invoice.advanceApplied` below is purely a DISPLAY/reporting field
-    // (drives the invoice's own `outstanding` calc and the "Advance
-    // Applied" UI) recording how much of this invoice the vendor's
-    // already-reserved PO-level advance (ProcurementOrder.advanceApplied)
-    // covers — not a second ledger movement. A PO can be billed across
-    // multiple invoices (partial GRNs), so what's left to attribute here
-    // is that reservation minus whatever earlier invoices on the same PO
-    // already claimed.
-    const poAdvanceApplied = invoice.procurementOrder?.advanceApplied || 0;
-    let advanceAlreadyShown = 0;
-    if (poAdvanceApplied > 0) {
-      const priorInvoices = await tx.vendorInvoice.aggregate({
-        where: { poId: invoice.poId, id: { not: invoice.id } },
-        _sum: { advanceApplied: true }
-      });
-      advanceAlreadyShown = priorInvoices._sum.advanceApplied || 0;
-    }
-    const advanceApplied = Math.max(0, Math.min(invoice.amount, poAdvanceApplied - advanceAlreadyShown));
-
-    // 3. PAID once advance alone covers the full gross amount — status is
-    // otherwise left as-is (still PENDING) so the "Make Payment" action
-    // (gated on status === 'PENDING' in the Purchase Bills UI) stays
-    // available. Forcing it to APPROVED here would hide that action behind
-    // a status the UI has no button to move a bill out of.
-    return tx.vendorInvoice.update({
-      where: { id: invoiceId },
-      data: {
-        advanceApplied,
-        status: advanceApplied >= invoice.amount - 0.01 ? 'PAID' : invoice.status
-      },
-      include: { vendor: true, procurementOrder: true, grn: true }
-    });
+    // The advance is already in the ledger as the DEBIT from the day it was
+    // paid; it needs no second row. How much of it this bill uses
+    // (`advanceApplied`) and whether the bill is settled is worked out here.
+    await syncVendorSettlement(tx, invoice.vendorId);
+    return tx.vendorInvoice.findUnique({ where: { id: invoiceId }, include: { vendor: true, procurementOrder: true, grn: true } });
   }
 
   /**
@@ -472,28 +522,21 @@ export class VendorInvoiceService {
    * moves the status to APPROVED for any caller that still relies on that
    * transition, unless it's already PAID.
    */
-  static async approve(invoiceId: string, approvedBy?: string) {
+  static async approve(invoiceId: string, actor?: AuditActor) {
     return prisma.$transaction(async (tx) => {
       const invoice = await tx.vendorInvoice.findUnique({ where: { id: invoiceId } });
-      if (!invoice) throw new Error('Invoice not found');
+      if (!invoice) throw new AppError('Bill not found', 404);
       if (invoice.status === 'PAID') throw new Error('Invoice already paid');
 
       const recognized = await this.recognizeLiability(tx, invoiceId);
       if (recognized.status === 'PAID') return recognized;
 
+      await writeAuditLog(tx, { module: 'PURCHASE_BILL', action: 'APPROVED', recordId: invoiceId, oldValue: { status: invoice.status }, newValue: { invoiceNumber: invoice.invoiceNumber }, actor });
       return tx.vendorInvoice.update({
         where: { id: invoiceId },
         data: { status: 'APPROVED' },
         include: { vendor: true, procurementOrder: true }
       });
-    });
-  }
-
-  static async updateStatus(invoiceId: string, status: 'PENDING' | 'MATCHED' | 'MISMATCH' | 'APPROVED' | 'PAID') {
-    return prisma.vendorInvoice.update({
-      where: { id: invoiceId },
-      data: { status },
-      include: { vendor: true, procurementOrder: true }
     });
   }
 }

@@ -453,7 +453,7 @@ app.get('/api/vendors/:id/ledger', authenticate, authorizeRole(['SUPER_ADMIN', '
 app.get('/api/vendors/:id/returnable-materials', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.getVendorReturnableMaterials);
 app.get('/api/vendors/:id/aging', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.getVendorAging);
 app.post('/api/vendors/:id/payment', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ownPurchaseRefs, ProcurementController.recordPayment);
-app.post('/api/vendors/:id/adjustment', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendor'), ProcurementController.recordAdjustment);
+app.post('/api/vendors/:id/adjustment', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.recordAdjustment);
 app.get('/api/suppliers', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.getAllVendors); // Alias
 app.post('/api/suppliers', authenticate, authorizeRole(['SUPER_ADMIN']), ProcurementController.createVendor); // Alias
 
@@ -504,7 +504,6 @@ app.get('/api/vendor-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRA
 app.post('/api/vendor-invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownPurchaseRefs, VendorInvoiceController.create);
 app.post('/api/vendor-invoices/:id/match', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendorBill'), VendorInvoiceController.match);
 app.post('/api/vendor-invoices/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendorBill'), VendorInvoiceController.approve);
-app.patch('/api/vendor-invoices/:id/status', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('vendorBill'), VendorInvoiceController.updateStatus);
 
 // Franchise Management & Logistics
 // Franchise Warehouse Setup (must be before /:id routes)

@@ -8,6 +8,8 @@ import { purchaseLineTax } from '../procurement/purchase-tax';
 import { syncPOReceiptState } from '../procurement/po-fulfilment';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
+import { lockVendor, postPurchaseReturn, syncVendorSettlement } from '../procurement/vendor-settlement';
+import { toStockQuantity } from '../procurement/purchase-units';
 
 
 export interface GrnReturnUpdateInput {
@@ -311,81 +313,15 @@ export class PurchaseService {
   }
 
   /**
-   * Recognize a Purchase Return in the Vendor Ledger (DEBIT) and update running balance.
-   * Idempotent: Skips if a RETURN ledger entry for this return already exists.
+   * Posts a completed return to the vendor ledger, on the bill its goods came
+   * in on, and settles that bill again. Safe to repeat. A GRN-rejection return
+   * moves no money (audit C-04): rejected goods were never billed.
    */
   static async recognizeReturn(tx: any, returnId: string) {
-    const pr = await tx.purchaseReturn.findUnique({
-      where: { id: returnId },
-      include: {
-        vendor: true,
-        items: true,
-        procurementOrder: { include: { invoices: true } }
-      }
-    });
-    if (!pr) throw new Error('Purchase Return not found');
-
-    // Audit C-04: rejected goods were never billed — GRNService.approve bills
-    // ACCEPTED quantity only — so a GRN-rejection return must not reduce the
-    // vendor payable (that would be a second, phantom reduction). It is a
-    // physical/logistics document only. (Matches the documented expectation
-    // in src/tests/purchase-return-simplified-workflow.test.ts, check 7c.)
-    if (pr.returnSource === 'GRN_REJECTION') return pr;
-
-    const taxableReturnAmount = Number(pr.taxableValue ?? pr.refundAmount) || pr.items.reduce(
-      (sum: number, item: any) => sum + (Number(item.quantity) || 0) * (Number(item.rate) || 0),
-      0
-    );
-    const returnTaxAmount = Number(pr.taxAmount ?? ((Number(pr.cgst) || 0) + (Number(pr.sgst) || 0) + (Number(pr.igst) || 0)));
-    const returnAmount = taxableReturnAmount + returnTaxAmount;
-    if (returnAmount <= 0) return pr;
-
-    let invoiceId: string | undefined = undefined;
-    let billRefNote = '';
-    const linkedInvoice = pr.procurementOrder?.invoices?.[0];
-    if (linkedInvoice) {
-      invoiceId = linkedInvoice.id;
-      billRefNote = ` against Purchase Bill ${linkedInvoice.invoiceNumber}`;
-    }
-
-    const alreadyPosted = await tx.vendorLedger.findFirst({
-      where: {
-        vendorId: pr.vendorId,
-        referenceType: 'RETURN',
-        OR: [
-          { referenceId: pr.id },
-          { referenceId: pr.returnNumber }
-        ]
-      }
-    });
-    if (alreadyPosted) {
-      if (Math.abs(returnAmount - Number(alreadyPosted.amount || 0)) > 0.011) throw new Error('A posted return ledger amount differs from its tax snapshot. An authorised, audited accounting correction is required.');
-      return pr;
-    }
-
-    const lastEntry = await tx.vendorLedger.findFirst({
-      where: { vendorId: pr.vendorId },
-      orderBy: { createdAt: 'desc' }
-    });
-    const currentBalance = lastEntry ? lastEntry.balanceAfterTransaction : 0;
-    const nextBalance = currentBalance - returnAmount;
-
-    await tx.vendorLedger.create({
-      data: {
-        vendorId: pr.vendorId,
-        type: 'DEBIT',
-        amount: returnAmount,
-        balanceAfterTransaction: nextBalance,
-        sourceModule: 'PROCUREMENT',
-        referenceType: 'RETURN',
-        referenceId: pr.returnNumber,
-        invoiceId,
-        paymentMode: 'CASH',
-        note: `Purchase Return ${pr.returnNumber}${billRefNote}: ${pr.reason}`,
-        createdAt: pr.createdAt || new Date()
-      }
-    });
-
+    const { vendorId } = await tx.purchaseReturn.findUniqueOrThrow({ where: { id: returnId }, select: { vendorId: true } });
+    await lockVendor(tx, vendorId);
+    const pr = await postPurchaseReturn(tx, returnId);
+    await syncVendorSettlement(tx, vendorId);
     return pr;
   }
 
@@ -420,6 +356,11 @@ export class PurchaseService {
       if (!Number.isFinite(q) || q <= 0) throw new AppError('Every return item needs a quantity greater than zero.', 400);
     }
 
+    return prisma.$transaction(async (tx) => {
+    // Two returns for one vendor are checked one after the other, so both
+    // cannot claim the same goods. The checks below read saved data, which the
+    // first return has finished writing when the second gets this lock.
+    if (!(await lockVendor(tx, data.vendorId))) throw new AppError('Vendor not found.', 404);
     if (data.procurementOrderId) {
       const po = await prisma.procurementOrder.findUnique({ where: { id: data.procurementOrderId }, select: { vendorId: true } });
       if (!po || po.vendorId !== data.vendorId) throw new AppError('The purchase order does not belong to this vendor.', 400);
@@ -496,7 +437,7 @@ export class PurchaseService {
     if (returnSource === 'MANUAL' && data.procurementOrderId) {
       const bill = await prisma.vendorInvoice.findFirst({
         where: { poId: data.procurementOrderId },
-        include: { grn: { include: { items: true } } },
+        include: { grn: { include: { items: { include: { inventoryItem: { select: { unit: true } } } } } } },
         orderBy: { createdAt: 'desc' }
       });
 
@@ -511,7 +452,8 @@ export class PurchaseService {
           const ratio = totalBilledValue.isZero() ? new Decimal(1) : lineValue.dividedBy(totalBilledValue);
           const billGoodsValue = new Decimal(bill.subtotal ?? totalBilledValue).minus(bill.discountAmount ?? 0).plus(bill.freightCost ?? 0);
           const allocatedBillAmount = billGoodsValue.times(ratio);
-          const effectiveRate = allocatedBillAmount.dividedBy(new Decimal(gi.acceptedQty));
+          // Per stock unit, the unit a return is entered in.
+          const effectiveRate = allocatedBillAmount.dividedBy(new Decimal(toStockQuantity(gi.acceptedQty, gi.unit, gi.inventoryItem?.unit)));
           effectiveRateMap.set(gi.materialId, effectiveRate);
         }
 
@@ -532,7 +474,6 @@ export class PurchaseService {
     const refundAmount = resolvedItems.reduce((s, i) =>
       new Decimal(s).plus(new Decimal(i.quantity).times(i.rate)).toNumber(), 0);
 
-    return prisma.$transaction(async (tx) => {
       const created = await tx.purchaseReturn.create({
         data: {
           returnNumber: await generateReturnNumber(tx),
@@ -568,7 +509,7 @@ export class PurchaseService {
       });
 
       return created;
-    });
+    }, { maxWait: 10000, timeout: 30000 });
   }
 
   /**
@@ -710,6 +651,7 @@ export class PurchaseService {
         include: { items: true, vendor: true }
       });
       if (!existing) throw new Error('Purchase Return not found');
+      await lockVendor(tx, existing.vendorId);
       const submittedReason = data.reason?.trim();
       if (status === 'COMPLETED' && existing.returnSource === 'GRN_REJECTION' && !submittedReason && existing.reason === 'PENDING_RETURN_REASON') {
         throw new Error('Return reason is required before submitting this GRN product return.');

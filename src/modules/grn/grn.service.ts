@@ -2,6 +2,8 @@ import prisma from '../../lib/prisma';
 import { isPOReceiptEligible } from '../procurement/po-receipt-status';
 import { purchaseLineTax } from '../procurement/purchase-tax';
 import { InventoryService } from '../inventory/inventory.service';
+import { lockVendorOfPO } from '../procurement/vendor-settlement';
+import { purchaseBusinessDate } from '../procurement/purchase-dates';
 import { ProcurementService } from '../procurement/procurement.service';
 import { VendorInvoiceService } from '../vendor-invoices/vendor-invoices.service';
 import { PurchaseService } from '../purchase/purchase.service';
@@ -417,6 +419,7 @@ export class GRNService {
     } else {
       try {
         grnId = await prisma.$transaction(async tx => {
+          await lockVendorOfPO(tx, poId);
           const grn = await this.createDraftInTx(tx, poId, { ...data, rejectionReason: data.rejectionReason ?? opts.rejectionReason }, { strict: true });
           if (post) await this.approveInTx(tx, grn.id, opts.user, { rejectionReason: opts.rejectionReason });
           return grn.id;
@@ -502,6 +505,10 @@ export class GRNService {
     if (data.receivedAt) {
       receivedAt = new Date(data.receivedAt);
       if (isNaN(receivedAt.getTime())) throw new AppError('Invalid received date.', 400);
+      // By business day: the screen sends a date, at 12 noon.
+      const day = purchaseBusinessDate(receivedAt);
+      if (day > purchaseBusinessDate()) throw new AppError('Received date cannot be in the future.', 400);
+      if (day < purchaseBusinessDate(po.createdAt)) throw new AppError(`Received date cannot be before the Purchase Order date (${purchaseBusinessDate(po.createdAt)}).`, 400);
     }
 
     const branch = await this.branchOfOrder(tx, poId);
@@ -685,7 +692,11 @@ export class GRNService {
   }
   /** Post a draft GRN (PATCH /api/grn/:id/approve). */
   static async approve(grnId: string, user?: any, options: { rejectionReason?: string } = {}) {
-    return prisma.$transaction(tx => this.approveInTx(tx, grnId, user, options), GRN_TX_OPTIONS);
+    return prisma.$transaction(async tx => {
+      const draft = await tx.goodsReceipt.findUnique({ where: { id: grnId }, select: { poId: true } });
+      if (draft) await lockVendorOfPO(tx, draft.poId);
+      return this.approveInTx(tx, grnId, user, options);
+    }, GRN_TX_OPTIONS);
   }
 
   /**
@@ -1034,7 +1045,9 @@ export class GRNService {
               freightCost: commercials.freightCost || 0,
               warehouseId: commercials.warehouseId,
               status: 'PENDING',
-              billDate: new Date()
+              // The goods' day, so the bill falls in the right GST month. The
+              // date on the vendor's own bill can be entered afterwards.
+              billDate: grn.receivedAt
             }
           });
 

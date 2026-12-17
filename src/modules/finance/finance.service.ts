@@ -184,6 +184,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { creditNotesOf, debitNotesWhere, gstBooks, GstBooks, gstPartiesFor, inwardFromHq, sumNotes } from './gst-registration';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
+import { lockVendor, postVendorLedger, readBillOutstanding, syncVendorSettlement } from '../procurement/vendor-settlement';
 import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
 import { documentIdForSubmission } from '../../utils/submission-key.util';
 
@@ -1677,6 +1678,9 @@ export class FinanceService {
     const linkedDocType = data.linkedDocType || 'DIRECT';
     const linkedDocId = data.linkedDocId;
     const entityId = data.entityId || data.entity; // Compatibility with both naming conventions
+    // A vendor's bill is settled only by that vendor's own payment.
+    const vendorId: string | null = data.entityType === 'VENDOR' && entityId ? entityId : null;
+    if (data.vendorInvoiceId && !vendorId) throw new PaymentValidationError('BILL_VENDOR_MISMATCH', 'A vendor bill can only be paid to its own vendor.');
 
     // Robust type mapping for cross-module compatibility
     let paymentType = data.type || 'DIRECT';
@@ -1733,6 +1737,8 @@ export class FinanceService {
     const paymentDate = resolvePaymentDate(data.createdAt);
 
     const operation = async (tx: any) => {
+      // Payments to one vendor run one after the other (see vendor-settlement).
+      if (vendorId && !(await lockVendor(tx, vendorId))) throw new PaymentValidationError('VENDOR_NOT_FOUND', 'Vendor not found.');
       // 0. Idempotency: a retry/double-click/API re-entry carrying the same
       // key must return the ALREADY-created payment instead of posting a
       // second one. Checked first so a fast in-transaction re-entry never
@@ -1763,6 +1769,15 @@ export class FinanceService {
         const vendor = await tx.vendor.findUnique({ where: { id: entityId }, select: { franchiseId: true } });
         if (vendor && (await ownerKeyOf(vendor.franchiseId, tx)) !== (await ownerKeyOf(account.franchiseId, tx))) {
           throw new PaymentValidationError('INVALID_ACCOUNT_FOR_PAYMENT_MODE', `"${account.name}" belongs to a different branch than this vendor. Choose an account of the vendor's own branch.`);
+        }
+      }
+
+      if (data.vendorInvoiceId) {
+        const bill = await tx.vendorInvoice.findUnique({ where: { id: data.vendorInvoiceId } });
+        if (!bill || bill.vendorId !== vendorId) throw new PaymentValidationError('BILL_VENDOR_MISMATCH', 'This bill does not belong to this vendor.');
+        const outstanding = await readBillOutstanding(tx, bill);
+        if (flow === 'OUT' && status === 'PAID' && !data.allowOverpayment && amount > outstanding + 0.01) {
+          throw new PaymentValidationError('PAYMENT_EXCEEDS_OUTSTANDING', `Invalid payment amount: ₹${amount} exceeds the outstanding balance (₹${outstanding.toFixed(2)}) on this bill.`);
         }
       }
 
@@ -1944,56 +1959,23 @@ export class FinanceService {
       // orphaned VendorLedger row keyed by a non-vendor id. Every real vendor-payment
       // call site already passes entityType: 'VENDOR' explicitly, so this fallback
       // was both unnecessary and incorrect.
-      if (data.entityType === 'VENDOR') {
-        const vendorId = entityId;
-        if (vendorId) {
-          const lastEntry = await tx.vendorLedger.findFirst({
-            where: { vendorId },
-            orderBy: { createdAt: 'desc' }
-          });
-          const currentBalance = lastEntry ? lastEntry.balanceAfterTransaction : 0;
-
-          const isOutflow = flow === 'OUT';
-          await tx.vendorLedger.create({
-            data: {
-              vendorId,
-              type: isOutflow ? 'DEBIT' : 'CREDIT',
-              amount: amount,
-              balanceAfterTransaction: isOutflow ? currentBalance - amount : currentBalance + amount,
-              sourceModule: sourceModule as any,
-              referenceType: data.type === 'ADVANCE' ? 'ADVANCE' : (data.type === 'REFUND' ? 'REFUND' : 'PAYMENT'),
-              referenceId: payment.id,
-              invoiceId: data.vendorInvoiceId,
-              accountId: account?.id,
-              paymentMode: resolvedPaymentMode as any,
-              note: data.note || `Payment #${paymentNumber} recorded`,
-              createdAt: paymentDate
-            }
-          });
-
-          // Update Invoice Status if linked
-          if (data.vendorInvoiceId) {
-            const inv = await tx.vendorInvoice.findUnique({ where: { id: data.vendorInvoiceId } });
-            if (inv) {
-              // Check if fully paid: cash/bank payments PLUS whatever advance
-              // was already applied to this invoice must cover the gross
-              // amount — advance settles the invoice too, it just isn't a
-              // Payment row, so leaving it out of this sum under-counted
-              // how much of the invoice was actually settled.
-              const totalPaid = await tx.payment.aggregate({
-                where: { vendorInvoiceId: data.vendorInvoiceId, status: 'PAID', isCancelled: false },
-                _sum: { paidAmount: true }
-              });
-              const total = (totalPaid._sum.paidAmount || 0) + (inv.advanceApplied || 0);
-              if (total >= inv.amount - 0.01) {
-                await tx.vendorInvoice.update({
-                  where: { id: data.vendorInvoiceId },
-                  data: { status: 'PAID' }
-                });
-              }
-            }
-          }
-        }
+      if (vendorId) {
+        await postVendorLedger(tx, {
+          vendorId,
+          type: flow === 'OUT' ? 'DEBIT' : 'CREDIT',
+          amount,
+          sourceModule: sourceModule as any,
+          referenceType: data.type === 'ADVANCE' ? 'ADVANCE' : (data.type === 'REFUND' ? 'REFUND' : 'PAYMENT'),
+          referenceId: payment.id,
+          invoiceId: data.vendorInvoiceId,
+          accountId: account?.id,
+          paymentMode: resolvedPaymentMode as any,
+          note: data.note || `Payment #${paymentNumber} recorded`,
+          createdAt: paymentDate
+        });
+        // Bill and order status. A caller with its own transaction still has
+        // an order to update and does this at its end.
+        if (!data.tx) await syncVendorSettlement(tx, vendorId);
       }
 
       // 5a. If this is a Customer Payment, record in CustomerLedger. CREDIT
@@ -2274,6 +2256,8 @@ export class FinanceService {
         }
       }
 
+      const vendorIds: string[] = [...new Set<string>(legs.filter(leg => leg.entityType === 'VENDOR' && leg.entityId).map(leg => leg.entityId))].sort();
+      for (const id of vendorIds) await lockVendor(tx, id);
       const reversed: Array<{ paymentId: string; flow: string | null; amount: number; accountId: string | null }> = [];
       for (const leg of legs) {
         const claim = await tx.payment.updateMany({
@@ -2330,6 +2314,7 @@ export class FinanceService {
         await this.recomputeDocumentsAfterPaymentCancel(tx, leg, flow);
         reversed.push({ paymentId: leg.id, flow, amount, accountId: leg.accountId });
       }
+      for (const id of vendorIds) await syncVendorSettlement(tx, id);
 
       await writeAuditLog(tx, {
         module: 'FINANCE',

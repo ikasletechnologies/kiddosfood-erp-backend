@@ -12,6 +12,8 @@ import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { assertBranchMayBuy, assertNoProductLine, assertSameBooks, branchIdOf, branchMaterial, FINISHED_GOODS_FROM_HQ, VendorScope } from './purchase-scope';
 import { assertAdvanceMatchesTerms, normalizeAdvancePayment, normalizePaymentTerms } from './po-payment-terms';
+import { assertOrderUnit, toStockQuantity } from './purchase-units';
+import { billOutstanding, lockVendor, lockVendorOfPO, postPurchaseReturn, postVendorLedger, readBillOutstanding, returnedByBill, syncVendorSettlement, vendorLedgerBalance } from './vendor-settlement';
 
 /** Statuses in which a PO has had no receipt/billing effect and may be cancelled (audit C-05). */
 export const PO_CANCELLABLE_STATUSES: string[] = ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'ORDERED', 'SENT'];
@@ -174,7 +176,8 @@ export class ProcurementService {
           const materialId = item.inventoryItem.id;
           const acceptedQty = Number(item.acceptedQty) || 0;
           const price = Number(item.price) || 0;
-          const poItem = (order.poItems || []).find((pi: any) => pi.inventoryItemId === item.materialId);
+          // Bought in G, stocked in KG: quantity and average price are per stock unit.
+          const stockQty = toStockQuantity(acceptedQty, item.unit, item.inventoryItem.unit);
           const gstRate = purchaseLineTax(order.poItems || [], item.materialId, item.inventoryItem.name);
 
           const lineGoodsValue = acceptedQty * price;
@@ -184,7 +187,7 @@ export class ProcurementService {
           const prev = map.get(materialId);
           map.set(materialId, {
             material: item.inventoryItem,
-            quantity: (prev?.quantity || 0) + acceptedQty,
+            quantity: (prev?.quantity || 0) + stockQty,
             goodsValue: (prev?.goodsValue || 0) + lineGoodsValue,
             gstAmount: (prev?.gstAmount || 0) + lineGst,
             totalAmount: (prev?.totalAmount || 0) + lineGoodsValue + lineGst,
@@ -401,7 +404,7 @@ export class ProcurementService {
           },
           orderBy: { createdAt: 'desc' }
         },
-        invoices: true,
+        invoices: { include: { payments: { where: { status: 'PAID', isCancelled: false }, select: { paidAmount: true } } } },
         ledgerEntries: true,
         suppliedMaterials: { include: { material: true } },
         _count: { select: { orders: true } } 
@@ -470,9 +473,16 @@ export class ProcurementService {
       : 0;
 
     const suppliedMaterials = this.aggregateMaterialHistory(vendor.orders || []);
+    const returned = await returnedByBill(prisma, { vendorId: id });
+    const invoices = vendor.invoices.map(({ payments, ...bill }) => {
+      const paid = payments.reduce((s, p) => s + (p.paidAmount || 0), 0);
+      const returnedAmount = returned.get(bill.id) || 0;
+      return { ...bill, paid, paidAmount: paid, returnedAmount, outstanding: billOutstanding(bill, paid, returnedAmount) };
+    });
 
     return {
       ...vendor,
+      invoices,
       totalPurchased: totalOwedByUs,
       totalPaid: totalPaidToThem,
       totalPayments,
@@ -616,10 +626,10 @@ export class ProcurementService {
         }
       }
 
-        // Recalculate subsequent balances if needed
-        // (For simplicity, the running balances are usually fetched live via getVendors calculation, 
-        // but to ensure the UI ledger is perfect, we can leave it to the UI or run a migration. 
-        // We update the entry's amount which fixes the getVendors calculation.)
+      if (data.openingBalance !== undefined) {
+        await lockVendor(tx, id);
+        await syncVendorSettlement(tx, id);
+      }
       return vendor;
     });
   }
@@ -817,28 +827,7 @@ export class ProcurementService {
         throw new Error(`"${inventoryItem.name}" is a Raw Material and cannot be purchased on a Finished Goods PO — select Raw Material purchase type.`);
       }
 
-      // Unit Validation: Ensure the transaction unit is compatible with the item's base unit.
-      if (item.unit && inventoryItem?.unit) {
-        const u1 = item.unit.toUpperCase();
-        const u2 = inventoryItem.unit.toUpperCase();
-        const countUnits = ['PC', 'PCS', 'UNIT', 'PACKET', 'BOX', 'NOS'];
-        const isCount1 = countUnits.includes(u1);
-        const isCount2 = countUnits.includes(u2);
-        if (u1 !== u2) {
-          if (isCount1 && isCount2) {
-            // Both are discrete count units
-          } else if (isCount1 || isCount2) {
-            throw new Error(`Unit mismatch for "${inventoryItem.name}": Cannot convert count unit ${u1} to measurement unit ${u2}`);
-          } else {
-            try {
-              const { convertMeasurement } = require('@businessgroupikasle/erp-units');
-              convertMeasurement(item.quantity, u1, u2);
-            } catch (e: any) {
-              throw new Error(`Unit mismatch for "${inventoryItem.name}": ${e.message}`);
-            }
-          }
-        }
-      }
+      assertOrderUnit(inventoryItem!, item.unit, item.quantity);
 
       const gstRate = purchaseGstRate(item.gstRate, inventoryItem?.name || 'PO line');
       const subtotal = item.quantity * item.price;
@@ -921,6 +910,11 @@ export class ProcurementService {
 
     try {
       return await prisma.$transaction(async (tx) => {
+      await lockVendor(tx, data.vendorId);
+      // Two orders saved together must not both spend the same vendor credit.
+      if (appliedFromCredit > 0 && appliedFromCredit > (await this.getAvailableAdvance(data.vendorId, tx)) + 0.01) {
+        throw new AppError('The vendor credit was just used by another order. Open the order again and check the available credit.', 409);
+      }
       // PO numbers are always generated here, inside the create transaction —
       // never accepted from the client. A client-supplied number can't be
       // trusted as authoritative: it can go stale (computed before other POs
@@ -1050,8 +1044,16 @@ export class ProcurementService {
         });
       }
 
-      return po;
+      await writeAuditLog(tx, {
+        module: 'PURCHASE_ORDER',
+        action: 'CREATED',
+        recordId: po.id,
+        newValue: { poNumber, status: po.status, vendorId: po.vendorId, totalAmount: po.totalAmount, advance: providedAmount, lines: poItemsData.length },
+        actor
       });
+      await syncVendorSettlement(tx, data.vendorId);
+      return tx.procurementOrder.findUniqueOrThrow({ where: { id: po.id }, include: { poItems: { include: { inventoryItem: true } }, vendor: true } });
+      }, { maxWait: 10000, timeout: 30000 });
     } catch (error: any) {
       if (error?.code === 'P2002' && error?.meta?.target?.includes?.('poNumber')) {
         throw new Error('Purchase Order number generation collided. Please try again.');
@@ -1085,8 +1087,9 @@ export class ProcurementService {
     paymentTerms?: string;
     items?: Array<{ inventoryItemId: string; quantity: number; price: number; gstRate?: number; unit?: string; isBulk?: boolean; productId?: string }>;
     manualTax?: { cgst: number, sgst: number, igst: number };
-  }) {
+  }, actor?: AuditActor) {
     return prisma.$transaction(async (tx) => {
+      await lockVendorOfPO(tx, poId);
       const po = await tx.procurementOrder.findUnique({ where: { id: poId }, include: { poItems: true } });
       if (!po) throw new Error('Purchase Order not found');
 
@@ -1114,6 +1117,9 @@ export class ProcurementService {
         if (!newVendor) throw new Error('Vendor not found.');
         if (newVendor.status !== 'ACTIVE') {
           throw new Error('This vendor is blocked and cannot be used for Purchase Orders.');
+        }
+        if (data.vendorId !== po.vendorId && ((po.paid || 0) > 0 || (po.advancePaid || 0) > 0)) {
+          throw new AppError('This order has an advance paid to its vendor, so the vendor cannot be changed. Cancel the advance payment first, or cancel this order and raise a new one.', 409);
         }
         updateData.vendorId = data.vendorId;
       }
@@ -1208,14 +1214,7 @@ export class ProcurementService {
             throw new Error(`"${inventoryItem.name}" is a Raw Material and cannot be purchased on a Finished Goods PO — select Raw Material purchase type.`);
           }
 
-          if (item.unit && inventoryItem?.unit) {
-             try {
-                const { convertMeasurement } = require('@businessgroupikasle/erp-units');
-                convertMeasurement(item.quantity, item.unit.toUpperCase(), inventoryItem.unit.toUpperCase());
-             } catch (e: any) {
-                throw new Error(`Unit mismatch for "${inventoryItem.name}": ${e.message}`);
-             }
-          }
+          assertOrderUnit(inventoryItem!, item.unit, item.quantity);
 
           const gstRate = purchaseGstRate(item.gstRate, inventoryItem?.name || 'PO line');
           const subtotal = item.quantity * item.price;
@@ -1302,12 +1301,22 @@ export class ProcurementService {
         updateData.balance = Math.max(0, totalAmount - po.paid);
       }
 
-      return tx.procurementOrder.update({
+      if (updateData.totalAmount !== undefined && updateData.totalAmount < (po.paid || 0) - 0.01) {
+        throw new AppError(`The new total ₹${updateData.totalAmount} is less than the ₹${po.paid} already paid on this order. Cancel the advance payment first.`, 409);
+      }
+
+      const updated = await tx.procurementOrder.update({
         where: { id: poId },
         data: updateData,
         include: { vendor: true, poItems: { include: { inventoryItem: true } } }
       });
-    });
+      const brief = (order: any) => ({
+        status: order.status, vendorId: order.vendorId, totalAmount: order.totalAmount,
+        lines: order.poItems.map((i: any) => ({ item: i.itemName, quantity: i.quantity, unit: i.unit, price: i.price, gstRate: i.gstRate }))
+      });
+      await writeAuditLog(tx, { module: 'PURCHASE_ORDER', action: 'UPDATED', recordId: poId, oldValue: brief(po), newValue: { poNumber: po.poNumber, ...brief(updated) }, actor });
+      return updated;
+    }, { maxWait: 10000, timeout: 30000 });
   }
 
   /** The stock record an order line posts to: always the same branch's as the order. */
@@ -1362,6 +1371,7 @@ export class ProcurementService {
     const method = typeof input.paymentMode === 'string' && input.paymentMode ? input.paymentMode.toUpperCase() : 'CASH';
 
     return prisma.$transaction(async (tx) => {
+      await lockVendorOfPO(tx, poId);
       const locked: any[] = await tx.$queryRaw`SELECT id FROM "ProcurementOrder" WHERE id = ${poId} FOR UPDATE`;
       if (!locked.length) throw new AppError('Purchase Order not found', 404);
       const po = await tx.procurementOrder.findUniqueOrThrow({ where: { id: poId } });
@@ -1392,16 +1402,17 @@ export class ProcurementService {
       });
 
       const newPaid = Number(((po.paid || 0) + amount).toFixed(2));
-      const updated = await tx.procurementOrder.update({
+      await tx.procurementOrder.update({
         where: { id: poId },
         data: {
           advancePaid: { increment: amount },
           advanceApplied: { increment: amount },
           paid: newPaid,
           balance: Math.max(0, Number((po.totalAmount - newPaid).toFixed(2))),
-        },
-        include: { poItems: { include: { inventoryItem: true } }, vendor: true }
+        }
       });
+      await syncVendorSettlement(tx, po.vendorId);
+      const updated = await tx.procurementOrder.findUniqueOrThrow({ where: { id: poId }, include: { poItems: { include: { inventoryItem: true } }, vendor: true } });
 
       await writeAuditLog(tx, {
         module: 'PURCHASE_ORDER',
@@ -1428,6 +1439,7 @@ export class ProcurementService {
     if (reason.length < 3) throw new AppError('A short-close reason (at least 3 characters) is required.', 400);
 
     return prisma.$transaction(async (tx) => {
+      await lockVendorOfPO(tx, poId);
       const locked: any[] = await tx.$queryRaw`SELECT id FROM "ProcurementOrder" WHERE id = ${poId} FOR UPDATE`;
       if (!locked.length) throw new AppError('Purchase Order not found', 404);
       const po = await tx.procurementOrder.findUniqueOrThrow({ where: { id: poId } });
@@ -1448,7 +1460,7 @@ export class ProcurementService {
       const bills = await tx.vendorInvoice.aggregate({ where: { poId }, _sum: { amount: true } });
       const billedTotal = bills._sum.amount || 0;
 
-      const updated = await tx.procurementOrder.update({
+      await tx.procurementOrder.update({
         where: { id: poId },
         data: {
           status: 'RECEIVED',
@@ -1458,8 +1470,7 @@ export class ProcurementService {
           shortCloseReason: reason,
           shortClosedAt: new Date(),
           shortClosedBy: opts.actor?.userId || opts.actor?.label || null,
-        },
-        include: { vendor: true, poItems: { include: { inventoryItem: true } } }
+        }
       });
       // Undelivered balance is cancelled: PO lines' pendingQty becomes 0.
       await syncPOReceiptState(tx, poId);
@@ -1473,18 +1484,19 @@ export class ProcurementService {
         actor: opts.actor
       });
 
-      // Advance released above may now settle this PO's own bills.
-      await this.settleVendorOrders(po.vendorId, tx);
-      return updated;
+      // Only what was billed is owed now; with every bill paid the PO closes here.
+      await syncVendorSettlement(tx, po.vendorId);
+      return tx.procurementOrder.findUniqueOrThrow({ where: { id: poId }, include: { vendor: true, poItems: { include: { inventoryItem: true } } } });
     });
   }
 
-  static async approvePO(poId: string) {
-    return this.updatePOStatus(poId, 'APPROVED');
+  static async approvePO(poId: string, actor?: AuditActor) {
+    return this.updatePOStatus(poId, 'APPROVED', actor);
   }
 
-  static async updatePOStatus(poId: string, status: any) {
+  static async updatePOStatus(poId: string, status: any, actor?: AuditActor) {
     return prisma.$transaction(async (tx) => {
+      await lockVendorOfPO(tx, poId);
       const po = await tx.procurementOrder.findUnique({ where: { id: poId } });
       if (!po) throw new Error('Purchase Order not found');
       
@@ -1496,7 +1508,7 @@ export class ProcurementService {
           throw new Error('This vendor is blocked and cannot be used for Purchase Orders.');
         }
         updateData.approvedAt = new Date();
-        updateData.approvedBy = 'SUPER_ADMIN'; 
+        updateData.approvedBy = actor?.userId || actor?.label || null; 
       }
 
       const updated = await tx.procurementOrder.update({
@@ -1504,6 +1516,8 @@ export class ProcurementService {
         data: updateData,
         include: { vendor: true, poItems: { include: { inventoryItem: true } } }
       });
+
+      await writeAuditLog(tx, { module: 'PURCHASE_ORDER', action: `STATUS_${status}`, recordId: poId, oldValue: { status: po.status }, newValue: { status, poNumber: po.poNumber }, actor });
 
       // Approval alone never settles anything: an approved-but-unreceived PO
       // only shows as paid from payments/advances explicitly recorded on it
@@ -1520,8 +1534,9 @@ export class ProcurementService {
     });
   }
 
-  static async applyAdvanceToPO(poId: string) {
+  static async applyAdvanceToPO(poId: string, actor?: AuditActor) {
     return prisma.$transaction(async (tx) => {
+      await lockVendorOfPO(tx, poId);
       const po = await tx.procurementOrder.findUnique({
         where: { id: poId },
         include: { vendor: true }
@@ -1566,6 +1581,8 @@ export class ProcurementService {
       if (result.count === 0) {
         throw new Error('This Purchase Order was updated by another request — please retry.');
       }
+      await writeAuditLog(tx, { module: 'PURCHASE_ORDER', action: 'ADVANCE_APPLIED', recordId: poId, newValue: { amount: amountToApply, poNumber: po.poNumber }, actor });
+      await syncVendorSettlement(tx, po.vendorId);
 
       return tx.procurementOrder.findUnique({
         where: { id: poId },
@@ -1586,7 +1603,7 @@ export class ProcurementService {
    * are never read from here into a mutation — this only adds new `actual*`
    * fields alongside them.
    */
-  private static withActualCommercials(po: any, livePaid: number) {
+  private static withActualCommercials(po: any, livePaid: number, returned: Map<string, number>) {
     const invoices = po.invoices || [];
     const hasActualInvoice = invoices.length > 0;
     const sumInv = (field: string) => invoices.reduce((s: number, inv: any) => s + (inv[field] || 0), 0);
@@ -1610,10 +1627,9 @@ export class ProcurementService {
     const actualBalanceDue = hasActualInvoice
       ? Number(invoices.reduce((sum: number, inv: any) => {
           const paidOnInvoice = (inv.payments || [])
-            .filter((p: any) => !p.isCancelled)
+            .filter((p: any) => !p.isCancelled && p.status === 'PAID')
             .reduce((s: number, p: any) => s + (p.paidAmount || 0), 0);
-          const outstanding = (inv.amount || 0) - (inv.advanceApplied || 0) - paidOnInvoice;
-          return sum + Math.max(0, outstanding);
+          return sum + billOutstanding(inv, paidOnInvoice, returned.get(inv.id) || 0);
         }, 0).toFixed(2))
       : Math.max(0, Number((po.totalAmount - livePaid).toFixed(2)));
 
@@ -1644,6 +1660,7 @@ export class ProcurementService {
       },
       orderBy: { createdAt: 'desc' }
     });
+    const returned = await returnedByBill(prisma, { vendor: scope });
     return orders.map((po: any) => {
       // po.paid is maintained by every real payment/advance path. The old
       // max() against this PO's CREDIT ledger rows picked up the cancel /
@@ -1701,10 +1718,10 @@ export class ProcurementService {
         canReceive: isPOReceiptEligible(effectiveStatus) && !allFulfilled && totalItemsCount > receivedItemsCount,
         received: allFulfilled || po.received,
         paid: livePaid,
-        balanceDue: Math.max(0, Number((po.totalAmount - livePaid).toFixed(2))),
+        balanceDue: po.invoices?.length ? Math.max(0, po.balance || 0) : Math.max(0, Number((po.totalAmount - livePaid).toFixed(2))),
         totalItemsCount,
         receivedItemsCount,
-        ...this.withActualCommercials(po, livePaid)
+        ...this.withActualCommercials(po, livePaid, returned)
       };
     });
   }
@@ -1731,8 +1748,8 @@ export class ProcurementService {
     return {
       ...po,
       paid: livePaid,
-      balanceDue: Math.max(0, Number((po.totalAmount - livePaid).toFixed(2))),
-      ...this.withActualCommercials(po, livePaid)
+      balanceDue: po.invoices.length ? Math.max(0, po.balance || 0) : Math.max(0, Number((po.totalAmount - livePaid).toFixed(2))),
+      ...this.withActualCommercials(po, livePaid, await returnedByBill(prisma, { vendorId: po.vendorId }))
     };
   }
 
@@ -1757,6 +1774,7 @@ export class ProcurementService {
       throw new AppError('A cancellation reason (at least 3 characters) is required.', 400);
     }
     return prisma.$transaction(async (tx) => {
+      await lockVendorOfPO(tx, poId);
       const locked: any[] = await tx.$queryRaw`SELECT id FROM "ProcurementOrder" WHERE id = ${poId} FOR UPDATE`;
       if (!locked.length) throw new AppError('Purchase Order not found', 404);
       const po = await tx.procurementOrder.findUniqueOrThrow({ where: { id: poId } });
@@ -1789,6 +1807,8 @@ export class ProcurementService {
         newValue: { status: 'CANCELLED', reason, pendingGrnsCancelled: pendingGrns.count, poNumber: po.poNumber },
         actor: opts.actor
       });
+      // The advance kept for this order is free again and may settle open bills.
+      await syncVendorSettlement(tx, po.vendorId);
       return cancelled;
     });
   }
@@ -1885,74 +1905,22 @@ export class ProcurementService {
   }
 
   static async getVendorLedger(vendorId: string, _filters: any = {}) {
-    // 0. Auto-repair: sync any completed purchase returns for this vendor that are not yet in VendorLedger
-    try {
-      const completedReturns = await prisma.purchaseReturn.findMany({
-        where: {
-          vendorId,
-          status: 'COMPLETED'
-        },
-        include: {
-          procurementOrder: { include: { invoices: true } },
-          items: true
-        }
-      });
-
-      for (const pr of completedReturns) {
-        const taxableReturnAmount = Number(pr.taxableValue ?? pr.refundAmount) || 0;
-        const returnTaxAmount = Number(pr.taxAmount) ||
-          (Number(pr.cgst) || 0) + (Number(pr.sgst) || 0) + (Number(pr.igst) || 0);
-        const returnAmount = taxableReturnAmount + returnTaxAmount;
-        if (returnAmount <= 0) continue;
-
-        const alreadyPosted = await prisma.vendorLedger.findFirst({
-          where: {
-            vendorId: pr.vendorId,
-            referenceType: 'RETURN',
-            OR: [
-              { referenceId: pr.id },
-              { referenceId: pr.returnNumber }
-            ]
-          }
-        });
-
-        if (!alreadyPosted) {
-          await prisma.$transaction(async (tx) => {
-            const lastEntry = await tx.vendorLedger.findFirst({
-              where: { vendorId: pr.vendorId },
-              orderBy: { createdAt: 'desc' }
-            });
-            const currentBalance = lastEntry ? lastEntry.balanceAfterTransaction : 0;
-            const nextBalance = currentBalance - returnAmount;
-
-            let invoiceId: string | undefined = undefined;
-            let billRefNote = '';
-            const linkedInvoice = pr.procurementOrder?.invoices?.[0];
-            if (linkedInvoice) {
-              invoiceId = linkedInvoice.id;
-              billRefNote = ` against Purchase Bill ${linkedInvoice.invoiceNumber}`;
-            }
-
-            await tx.vendorLedger.create({
-              data: {
-                vendorId: pr.vendorId,
-                type: 'DEBIT',
-                amount: returnAmount,
-                balanceAfterTransaction: nextBalance,
-                sourceModule: 'PROCUREMENT',
-                referenceType: 'RETURN',
-                referenceId: pr.returnNumber,
-                invoiceId,
-                paymentMode: 'CASH',
-                note: `Purchase Return ${pr.returnNumber}${billRefNote}`,
-                createdAt: pr.createdAt || new Date()
-              }
-            });
-          });
-        }
+    // Old data: a completed return that never reached the ledger is posted now.
+    // Goods rejected at receipt are left out: they were never billed.
+    const completed = await prisma.purchaseReturn.findMany({
+      where: { vendorId, status: 'COMPLETED', returnSource: { not: 'GRN_REJECTION' } }, select: { id: true, returnNumber: true }
+    });
+    if (completed.length) {
+      const rows = await prisma.vendorLedger.findMany({ where: { vendorId, referenceType: 'RETURN' }, select: { referenceId: true } });
+      const posted = new Set(rows.map(r => r.referenceId));
+      const missing = completed.filter(r => !posted.has(r.id) && !posted.has(r.returnNumber));
+      if (missing.length) {
+        await prisma.$transaction(async tx => {
+          await lockVendor(tx, vendorId);
+          for (const r of missing) await postPurchaseReturn(tx, r.id);
+          await syncVendorSettlement(tx, vendorId);
+        }).catch(err => console.error('[ProcurementService] posting missing returns failed:', err));
       }
-    } catch (err) {
-      console.error('[ProcurementService] auto-sync returns error:', err);
     }
 
     const ledger = await prisma.vendorLedger.findMany({
@@ -2000,13 +1968,10 @@ export class ProcurementService {
       returnMap.set(r.returnNumber, r);
     });
     
+    // Always added up from the rows, so it ends at the vendor's real balance.
     let runningBalance = 0;
     return ledger.map(entry => {
-      if (entry.balanceAfterTransaction !== 0) {
-        runningBalance = entry.balanceAfterTransaction;
-      } else {
-        runningBalance += (entry.type === 'CREDIT' ? entry.amount : -entry.amount);
-      }
+      runningBalance = Number((runningBalance + (entry.type === 'CREDIT' ? entry.amount : -entry.amount)).toFixed(2));
 
       const paymentInfo = entry.referenceId ? paymentMap.get(entry.referenceId) : null;
       const returnInfo = entry.referenceId ? returnMap.get(entry.referenceId) : null;
@@ -2026,21 +1991,22 @@ export class ProcurementService {
     }).reverse();
   }
 
-  private static async getNextBalance(tx: any, vendorId: string, amount: number, type: 'CREDIT' | 'DEBIT'): Promise<number> {
-    const lastEntry = await tx.vendorLedger.findFirst({
-      where: { vendorId },
-      orderBy: { createdAt: 'desc' }
-    });
-    const currentBalance = lastEntry ? lastEntry.balanceAfterTransaction : 0;
-    return type === 'CREDIT' ? currentBalance + amount : currentBalance - amount;
-  }
-
+  /**
+   * Money paid to (or refunded by) a vendor.
+   *  - against a bill: never more than the bill still owes;
+   *  - against a PO: its open bills first, oldest first, and what is left over
+   *    becomes an advance kept for that PO;
+   *  - neither: on account. syncVendorSettlement uses it on the oldest bills.
+   */
   static async recordPayment(vendorId: string, data: {
-    amount: number; note: string; accountId: string; type?: 'PAYMENT' | 'ADVANCE' | 'REFUND';
+    amount: number; note: string; accountId: string; type?: string;
     paymentMode?: any; referenceId?: string; vendorInvoiceId?: string; transactionRef?: string;
     idempotencyKey?: string; allowOverpayment?: boolean; date?: string;
-  }) {
-    const { amount, note, accountId, type = 'PAYMENT', paymentMode, referenceId, vendorInvoiceId, transactionRef, idempotencyKey, allowOverpayment, date } = data;
+  }, actor?: AuditActor) {
+    const { note, accountId, paymentMode, vendorInvoiceId, transactionRef, idempotencyKey, allowOverpayment, date } = data;
+    const type = data.type === 'ADVANCE' || data.type === 'REFUND' ? data.type : 'PAYMENT';
+    const amount = Number(Number(data.amount).toFixed(2));
+    if (!Number.isFinite(amount) || amount <= 0) throw new AppError('Payment amount must be greater than zero.', 400);
     const modeMap: Record<string, string> = {
       CASH: 'CASH',
       UPI: 'UPI',
@@ -2052,202 +2018,141 @@ export class ProcurementService {
       RTGS: 'RTGS',
       IMPS: 'IMPS'
     };
-    const resolvedMode = modeMap[String(paymentMode || 'CASH').toUpperCase()] || 'CASH';
+    const method = modeMap[String(paymentMode || 'CASH').toUpperCase()] || 'CASH';
+    // The old Payables screen sent the bill's id as the order's id too.
+    const poId = data.referenceId && data.referenceId !== vendorInvoiceId ? data.referenceId : undefined;
 
     return prisma.$transaction(async (tx) => {
-      // Idempotency short-circuit for THIS function's own side effects (PO
-      // update, ledger sweep) — FinanceService.createPayment has the same
-      // check for the Payment/VendorLedger rows it owns, but a replay must
-      // not re-run recordPayment's own PO/settlement updates either, or a
-      // retry would apply the payment's effect on the PO twice even though
-      // no second Payment/ledger row gets created.
+      // Payments to one vendor run one after the other, so the second one sees
+      // what the first has settled.
+      if (!(await lockVendor(tx, vendorId))) throw new AppError('Vendor not found', 404);
+      // The same submission sent again: the payment it already made.
       if (idempotencyKey) {
         const existing = await tx.payment.findUnique({ where: { idempotencyKey } });
         if (existing) return existing;
       }
+      await syncVendorSettlement(tx, vendorId);
 
-      // Resolve which PO this payment should update. Paying from the Bills
-      // screen only ever passed vendorInvoiceId, never referenceId (a PO
-      // id) — so the linked PO's `paid`/`balance` never moved and stayed
-      // out of sync with what the invoice/vendor ledger showed as paid.
-      let targetPoId = referenceId;
-      if (!targetPoId && vendorInvoiceId) {
-        const inv = await tx.vendorInvoice.findUnique({ where: { id: vendorInvoiceId }, select: { poId: true } });
-        targetPoId = inv?.poId || undefined;
-      }
+      const bill = vendorInvoiceId ? await tx.vendorInvoice.findUnique({ where: { id: vendorInvoiceId } }) : null;
+      if (vendorInvoiceId && bill?.vendorId !== vendorId) throw new AppError('This bill does not belong to this vendor.', 400);
+      const po = poId ? await tx.procurementOrder.findUnique({ where: { id: poId } }) : null;
+      if (poId && po?.vendorId !== vendorId) throw new AppError('This purchase order does not belong to this vendor.', 400);
+      if (bill && po && bill.poId !== po.id) throw new AppError('This bill does not belong to this purchase order.', 400);
+      if (po?.status === 'CANCELLED') throw new AppError('This purchase order is cancelled.', 409);
 
-      // Outstanding = Invoice/PO gross total - advance already applied -
-      // previously recorded valid payments. Reject anything beyond that
-      // unless the caller explicitly opted into overpayment (which should
-      // be recorded as a fresh vendor advance, not silently absorbed here).
+      let outstanding: number | null = null;
       if (type === 'REFUND') {
-        const v = await this.getVendorById(vendorId);
-        if (!v) throw new Error("Vendor not found");
-        if (v.balance >= 0) {
-          throw new Error(`Cannot record refund. Vendor does not have a receivable balance (Current balance: ₹${v.balance}).`);
-        }
-        const receivable = Math.abs(v.balance);
-        if (amount > receivable + 0.01) {
-          throw new Error(`Refund amount of ₹${amount} exceeds the vendor's receivable balance of ₹${receivable.toFixed(2)}.`);
-        }
-      } else if (!allowOverpayment) {
-        let outstanding: number | null = null;
-        if (vendorInvoiceId) {
-          const inv = await tx.vendorInvoice.findUnique({ where: { id: vendorInvoiceId } });
-          if (inv) {
-            const priorPaid = await tx.payment.aggregate({
-              where: { vendorInvoiceId, status: 'PAID', isCancelled: false },
-              _sum: { paidAmount: true }
-            });
-            outstanding = inv.amount - (inv.advanceApplied || 0) - (priorPaid._sum.paidAmount || 0);
-          }
-        } else if (targetPoId) {
-          const po = await tx.procurementOrder.findUnique({ where: { id: targetPoId } });
-          if (po) outstanding = po.totalAmount - (po.paid || 0);
-        }
-        if (outstanding !== null && amount > outstanding + 0.01) {
-          throw new Error(`Payment of ₹${amount} exceeds the outstanding balance of ₹${Math.max(0, outstanding).toFixed(2)}. Pass allowOverpayment to record the excess as a vendor advance instead.`);
-        }
+        const balance = await vendorLedgerBalance(tx, vendorId);
+        if (balance >= 0) throw new Error(`Cannot record refund. Vendor does not have a receivable balance (Current balance: ₹${balance}).`);
+        if (amount > -balance + 0.01) throw new Error(`Refund amount of ₹${amount} exceeds the vendor's receivable balance of ₹${(-balance).toFixed(2)}.`);
+      } else if (bill) {
+        outstanding = await readBillOutstanding(tx, bill);
+      } else if (po) {
+        const billed = await tx.vendorInvoice.count({ where: { poId: po.id } });
+        outstanding = billed ? Math.max(0, po.balance) : Math.max(0, Number((po.totalAmount - (po.paid || 0)).toFixed(2)));
+      }
+      if (outstanding !== null && !allowOverpayment && amount > outstanding + 0.01) {
+        throw new Error(`Payment of ₹${amount} exceeds the outstanding balance of ₹${outstanding.toFixed(2)}. Pass allowOverpayment to record the excess as a vendor advance instead.`);
       }
 
-      // Centralized Payment, Account Adjustment, and VendorLedger posting —
-      // all in one place (FinanceService.createPayment). This function used
-      // to ALSO write its own VendorLedger DEBIT row for the same payment
-      // right after this call, which is exactly how one payment ended up as
-      // two identical "Payment Out" ledger rows under the same reference.
-      const payment = await FinanceService.createPayment({
-        tx,
-        amount,
-        type: type === 'ADVANCE' ? 'ADVANCE' : (type === 'REFUND' ? 'REFUND' : 'INVOICE_LINKED'),
-        flow: type === 'REFUND' ? 'IN' : 'OUT',
-        status: 'PAID',
-        sourceAccount: accountId,
-        method: resolvedMode,
-        sourceModule: 'PROCUREMENT',
-        linkedDocType: type === 'REFUND' ? 'DIRECT' : (vendorInvoiceId ? 'INVOICE' : (targetPoId ? 'PO' : 'DIRECT')),
-        linkedDocId: vendorInvoiceId || targetPoId,
-        vendorInvoiceId: vendorInvoiceId,
-        entityType: 'VENDOR',
-        entity: vendorId,
-        createdBy: 'PROCUREMENT_MODULE',
-        note: note,
-        reference: transactionRef,
-        idempotencyKey,
-        createdAt: date
-      });
+      const payments: any[] = [];
+      const pay = async (part: number, link: { billId?: string; poId?: string; type: string }) => {
+        // One place writes the Payment, the account movement and the ledger row.
+        const payment = await FinanceService.createPayment({
+          tx,
+          amount: part,
+          type: link.type,
+          flow: type === 'REFUND' ? 'IN' : 'OUT',
+          status: 'PAID',
+          sourceAccount: accountId,
+          method,
+          sourceModule: 'PROCUREMENT',
+          linkedDocType: link.billId ? 'INVOICE' : link.poId ? 'PO' : 'DIRECT',
+          linkedDocId: link.billId || link.poId,
+          vendorInvoiceId: link.billId,
+          allowOverpayment,
+          entityType: 'VENDOR',
+          entity: vendorId,
+          createdBy: actor?.label || actor?.userId || 'PROCUREMENT_MODULE',
+          note,
+          reference: transactionRef,
+          idempotencyKey: idempotencyKey && payments.length ? `${idempotencyKey}:${payments.length + 1}` : idempotencyKey,
+          createdAt: date
+        });
+        payments.push(payment);
+      };
 
-      // Update PO Payment status if linked (directly, or via the invoice's PO)
-      if (targetPoId) {
-        const po = await tx.procurementOrder.findUnique({ where: { id: targetPoId } });
-        if (po) {
-          const newPaid = (po.paid || 0) + Math.min(amount, po.totalAmount - (po.paid || 0));
-          await tx.procurementOrder.update({
-            where: { id: targetPoId },
-            data: {
-              paid: newPaid,
-              balance: Math.max(0, Number((po.totalAmount - newPaid).toFixed(2))),
-              status: (po.totalAmount - newPaid <= 0.01 && po.status === 'RECEIVED') ? 'CLOSED' : po.status
-            }
-          });
+      const moneyType = type === 'PAYMENT' ? 'INVOICE_LINKED' : type;
+      if (type === 'REFUND') {
+        await pay(amount, { type: 'REFUND' });
+      } else if (bill) {
+        await pay(amount, { billId: bill.id, type: moneyType });
+      } else if (po) {
+        let left = amount;
+        const openBills = await tx.vendorInvoice.findMany({ where: { poId: po.id }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }] });
+        for (const own of openBills) {
+          const part = Number(Math.min(left, await readBillOutstanding(tx, own)).toFixed(2));
+          if (part <= 0) continue;
+          await pay(part, { billId: own.id, type: 'INVOICE_LINKED' });
+          left = Number((left - part).toFixed(2));
         }
-      }
-
-      // Invoice status (PAID once cash+advance cover the gross amount) is
-      // already handled inside FinanceService.createPayment, which checks
-      // the actual paid total instead of blindly marking PAID regardless of
-      // whether `amount` covered the invoice — no need to repeat it here.
-
-      // Settle against any available advance
-      await this.settleVendorOrders(vendorId, tx);
-
-      return payment;
-    }, { maxWait: 5000, timeout: 20000 });
-  }
-
-  static async settleVendorOrders(vendorId: string, txParam?: any) {
-    const execute = async (tx: any) => {
-      // 1. Calculate total DEBIT entries (payments, advances, returns)
-      const entries = await tx.vendorLedger.findMany({
-        where: { vendorId }
-      });
-      const totalPaidToThem = entries
-        .filter((e: any) => e.type === 'DEBIT')
-        .reduce((s: number, e: any) => s + (e.amount || 0), 0);
-
-      // 2. Calculate the sum of po.paid for all orders (excluding cancelled)
-      const allPOs = await tx.procurementOrder.findMany({
-        where: { vendorId, status: { not: 'CANCELLED' } }
-      });
-      const totalPOPaid = allPOs.reduce((s: number, p: any) => s + (p.paid || 0), 0);
-
-      // 3. The difference is the unapplied advance/payment balance
-      let availableAdvance = Math.max(0, totalPaidToThem - totalPOPaid);
-
-      if (availableAdvance <= 0.01) return;
-
-      // 4. Find outstanding orders whose goods have been received (GRN
-      // approved), not closed, having remaining balance. APPROVED POs used to
-      // be included, so any unmatched vendor debit (a purchase return, or the
-      // part of a bill payment above its PO's total) was silently written
-      // into a just-approved PO's `paid` — showing it as Paid with 0 units
-      // received and no payment recorded against it. Advance on an
-      // unreceived PO is applied only explicitly (createPurchaseOrder's
-      // advancePaid, recordAdvancePayment, applyAdvanceToPO).
-      const outstandingOrders = await tx.procurementOrder.findMany({
-        where: {
-          vendorId,
-          status: 'RECEIVED',
-          balance: { gt: 0 }
-        },
-        orderBy: { createdAt: 'asc' }
-      });
-
-      for (const po of outstandingOrders) {
-        if (availableAdvance <= 0.01) break;
-        const currentPaid = po.paid || 0;
-        const remainingDue = Math.max(0, po.totalAmount - currentPaid);
-        if (remainingDue > 0) {
-          const amountToApply = Math.min(remainingDue, availableAdvance);
-          const newPaid = Number((currentPaid + amountToApply).toFixed(2));
-          const newBalance = Math.max(0, Number((po.totalAmount - newPaid).toFixed(2)));
-          
+        if (left > 0 && PO_ADVANCE_STATUSES.includes(po.status)) {
+          await pay(left, { poId: po.id, type: 'ADVANCE' });
+          const now = await tx.procurementOrder.findUniqueOrThrow({ where: { id: po.id } });
+          const paid = Number(((now.paid || 0) + left).toFixed(2));
           await tx.procurementOrder.update({
             where: { id: po.id },
-            data: {
-              paid: newPaid,
-              balance: newBalance,
-              status: (newBalance <= 0.01 && po.status === 'RECEIVED') ? 'CLOSED' : po.status
-            }
+            data: { advancePaid: { increment: left }, advanceApplied: { increment: left }, paid, balance: Math.max(0, Number((po.totalAmount - paid).toFixed(2))) }
           });
-          availableAdvance -= amountToApply;
+        } else if (left > 0) {
+          // Nothing more will be billed on this order. Old orders without a
+          // bill keep their own paid figure.
+          await pay(left, { poId: openBills.length ? undefined : po.id, type: moneyType });
+          if (!openBills.length) {
+            const paid = Number(Math.min(po.totalAmount, (po.paid || 0) + left).toFixed(2));
+            const balance = Math.max(0, Number((po.totalAmount - paid).toFixed(2)));
+            await tx.procurementOrder.update({ where: { id: po.id }, data: { paid, balance, status: balance <= 0.01 && po.status === 'RECEIVED' ? 'CLOSED' : po.status } });
+          }
         }
+      } else {
+        await pay(amount, { type: moneyType });
       }
-    };
 
-    if (txParam) {
-      await execute(txParam);
-    } else {
-      await prisma.$transaction(async (tx) => execute(tx), { maxWait: 5000, timeout: 20000 });
-    }
+      await syncVendorSettlement(tx, vendorId);
+      await writeAuditLog(tx, {
+        module: 'VENDOR_PAYMENT',
+        action: type === 'REFUND' ? 'REFUND_RECORDED' : 'PAYMENT_RECORDED',
+        recordId: payments[0].id,
+        newValue: { vendorId, amount, billId: bill?.id || null, poId: po?.id || null, accountId, payments: payments.map(p => ({ id: p.id, number: p.paymentNumber, amount: p.paidAmount, billId: p.vendorInvoiceId })) },
+        actor
+      });
+      return payments.length > 1 ? { ...payments[0], splitPayments: payments } : payments[0];
+    }, { maxWait: 10000, timeout: 30000 });
   }
 
-  static async recordAdjustment(vendorId: string, amount: number, type: 'CREDIT' | 'DEBIT', note: string, referenceType: any = 'ADJUSTMENT', referenceId?: string) {
-    const nextBalance = await prisma.$transaction(async (tx) => {
-      return this.getNextBalance(tx, vendorId, amount, type);
-    }, { maxWait: 5000, timeout: 20000 });
-    
-    return prisma.vendorLedger.create({
-      data: {
-          vendorId,
-          type,
-          amount,
-          balanceAfterTransaction: nextBalance,
-          paymentMode: 'CASH',
-          referenceType,
-          referenceId,
-          note: note || 'Manual Ledger Adjustment'
-      }
-    });
+  /** See syncVendorSettlement: bills, POs and the ledger always agree after it. */
+  static async settleVendorOrders(vendorId: string, txParam?: any) {
+    const run = async (tx: any) => {
+      await lockVendor(tx, vendorId);
+      await syncVendorSettlement(tx, vendorId);
+    };
+    return txParam ? run(txParam) : prisma.$transaction(run, { maxWait: 10000, timeout: 30000 });
+  }
+
+  /** A manual correction of what we owe (CREDIT: more, DEBIT: less). */
+  static async recordAdjustment(vendorId: string, amount: number, type: 'CREDIT' | 'DEBIT', note: string, actor?: AuditActor) {
+    const value = Number(Number(amount).toFixed(2));
+    if (!Number.isFinite(value) || value <= 0) throw new AppError('Adjustment amount must be greater than zero.', 400);
+    if (type !== 'CREDIT' && type !== 'DEBIT') throw new AppError('Adjustment type must be CREDIT or DEBIT.', 400);
+    const reason = typeof note === 'string' ? note.trim() : '';
+    if (reason.length < 3) throw new AppError('An adjustment reason (at least 3 characters) is required.', 400);
+    return prisma.$transaction(async (tx) => {
+      if (!(await lockVendor(tx, vendorId))) throw new AppError('Vendor not found', 404);
+      const row = await postVendorLedger(tx, { vendorId, type, amount: value, referenceType: 'ADJUSTMENT', note: reason });
+      await syncVendorSettlement(tx, vendorId);
+      await writeAuditLog(tx, { module: 'VENDOR_LEDGER', action: 'ADJUSTED', recordId: row.id, newValue: { vendorId, type, amount: value, reason, balanceAfter: row.balanceAfterTransaction }, actor });
+      return row;
+    }, { maxWait: 10000, timeout: 30000 });
   }
 
   static async getVendorAging(vendorId: string) {

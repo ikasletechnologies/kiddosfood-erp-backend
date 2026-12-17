@@ -105,7 +105,7 @@ test('3. no branch can open, change or delete another branch\'s (or HQ\'s) purch
       ['PATCH', `/api/purchase-orders/${po}/cancel`, { reason: 'x' }], ['PATCH', `/api/purchase-orders/${po}/short-close`, { reason: 'x' }], ['DELETE', `/api/purchase-orders/${po}`], ['POST', `/api/purchase-orders/${po}/apply-advance`],
       ['GET', `/api/purchase-orders/${po}/summary`], ['GET', `/api/purchase-orders/${po}/pending-items`], ['GET', `/api/purchase-orders/${po}/grns`], ['POST', `/api/purchase-orders/${po}/grns`, { items: [] }],
       ['GET', `/api/grn/po/${po}/remaining`], ['POST', `/api/grn/from-po/${po}`, { items: [] }], ['GET', `/api/grn/${g}`], ['PATCH', `/api/grn/${g}/approve`], ['PATCH', `/api/grn/${g}/cancel`, { reason: 'x' }],
-      ['POST', `/api/vendor-invoices/${bill}/match`], ['POST', `/api/vendor-invoices/${bill}/approve`], ['PATCH', `/api/vendor-invoices/${bill}/status`, { status: 'PAID' }],
+      ['POST', `/api/vendor-invoices/${bill}/match`], ['POST', `/api/vendor-invoices/${bill}/approve`],
       ['POST', '/api/vendor-invoices', { vendorId: v, amount: 10 }], ['POST', '/api/vendor-invoices', { vendorId: a.vendor.id, poId: po, amount: 10 }], ['POST', '/api/vendor-invoices', { vendorId: a.vendor.id, grnId: g, amount: 10 }],
       ['PATCH', `/api/purchase/returns/${r}`, { status: 'CANCELLED' }], ['POST', '/api/purchase/returns', { vendorId: v, reason: 'x', items: [{ itemName: x.material.name, quantity: 1 }] }], ['POST', '/api/purchase/returns', { vendorId: a.vendor.id, procurementOrderId: po, reason: 'x', items: [{ itemName: a.material.name, quantity: 1 }] }],
       ['GET', `/api/purchase-requests/${pr}`], ['PATCH', `/api/purchase-requests/${pr}/status`, { status: 'APPROVED' }], ['DELETE', `/api/purchase-requests/${pr}`],
@@ -210,7 +210,7 @@ test('7. two branches may use the same vendor bill number; one vendor may not', 
   const bill = (x: Books) => api('POST', '/api/vendor-invoices', x.user, { vendorId: x.vendor.id, invoiceNumber, amount: 100, items: [{ itemName: 'Shop cleaning', quantity: 1, price: 100 }] });
   const first = ok(await bill(a), 201);
   ok(await bill(b), 201);
-  assert.equal((await bill(a)).status, 400);
+  assert.equal((await bill(a)).status, 409);
   const po = await prisma.procurementOrder.findUniqueOrThrow({ where: { id: first.poId } });
   assert.equal(po.franchiseId, a.franchise.id);
 });
