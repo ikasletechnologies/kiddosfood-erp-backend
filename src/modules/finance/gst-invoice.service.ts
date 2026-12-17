@@ -1,5 +1,5 @@
 import prisma from '../../lib/prisma';
-import { isInterState as computeIsInterState, resolveSellerState } from '../../utils/gst-tax.util';
+import { getStateFromGstin, isInterState as computeIsInterState, resolveSellerState } from '../../utils/gst-tax.util';
 import { ActingUser, assertCanActOnFranchise } from '../../utils/ownership.util';
 
 interface GSTBreakdown {
@@ -53,8 +53,9 @@ export class GSTInvoiceService {
     // when both are known, falling back to the caller-supplied query param
     // only when HQ's own location isn't configured yet.
     const hqLocation = await resolveSellerState(null);
-    const resolvedInterState = (hqLocation && order.franchise.location)
-      ? computeIsInterState(order.franchise.location, hqLocation)
+    const buyerState = getStateFromGstin(order.franchise.gstNumber) || order.franchise.location;
+    const resolvedInterState = (hqLocation && buyerState)
+      ? computeIsInterState(buyerState, hqLocation)
       : isInterState;
 
     // Once HQ has billed the order, that tax invoice is the document: its

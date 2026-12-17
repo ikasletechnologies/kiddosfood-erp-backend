@@ -1,3 +1,4 @@
+import { getStateFromGstin } from '../../utils/gst-tax.util';
 import { AppError } from '../../middleware/error.middleware';
 
 // Field rules for the Super Admin Add / Edit Franchise form. Mirrored on the
@@ -70,6 +71,31 @@ export function validateKycFields(input: any) {
     data.panNumber = v || null;
   }
 
+  return { data, errors };
+}
+
+const GSTIN_REGEX = /^(\d{2})[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/;
+
+/** Optional GSTIN / address / PIN. Only keys present in `input` are returned; '' or null clears. */
+export function validateGstFields(input: any) {
+  const errors: FieldErrors = {};
+  const data: { gstNumber?: string | null; address?: string | null; pincode?: string | null } = {};
+  const has = (k: string) => input?.[k] !== undefined;
+  if (has('gstNumber')) {
+    const v = String(input.gstNumber ?? '').trim().toUpperCase();
+    if (v && (!GSTIN_REGEX.test(v) || !getStateFromGstin(v))) errors.gstNumber = 'Enter a valid 15-character GSTIN (e.g. 33ABCDE1234F1Z5)';
+    data.gstNumber = v || null;
+  }
+  if (has('address')) {
+    const v = String(input.address ?? '').trim();
+    if (v.length > 300) errors.address = 'Address must be at most 300 characters';
+    data.address = v || null;
+  }
+  if (has('pincode')) {
+    const v = String(input.pincode ?? '').trim();
+    if (v && !/^[1-9]\d{5}$/.test(v)) errors.pincode = 'Enter a valid 6-digit PIN code';
+    data.pincode = v || null;
+  }
   return { data, errors };
 }
 

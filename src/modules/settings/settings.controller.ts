@@ -23,7 +23,14 @@ export class SettingsController {
 
   static async getCompanyProfile(req: Request, res: Response) {
     try {
-      const profile = await SettingsService.getCompanyProfile();
+      // ?franchiseId=<seller of the document>; `hq` asks for head office. Without
+      // it HQ gets the company and a branch gets itself.
+      const user = (req as any).user;
+      const asked = typeof req.query.franchiseId === 'string' ? req.query.franchiseId : undefined;
+      if (asked === undefined && user?.role === 'SUPER_ADMIN') return res.json(await SettingsService.getCompanyProfile());
+      const seller = asked === undefined ? user?.franchiseId : asked === 'hq' ? null : asked;
+      const profile = await SettingsService.getSellerProfile(seller);
+      if (user?.role !== 'SUPER_ADMIN' && profile.isBranch && seller !== user?.franchiseId) return res.status(403).json({ error: 'Access denied to other franchise details' });
       res.json(profile);
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });

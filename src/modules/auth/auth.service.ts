@@ -5,11 +5,12 @@ import { AppError } from '../../middleware/error.middleware';
 import { UserRole } from '@prisma/client';
 import { writeAuditLog } from '../../lib/audit-log';
 
-/** Deleting a franchise must also end access for its logins. */
+/** Deleting or deactivating a franchise must also end access for its logins. */
 async function assertFranchiseOpen(user: { role: UserRole; franchiseId: string | null }) {
   if (user.role !== UserRole.FRANCHISE_ADMIN || !user.franchiseId) return;
   const franchise = await prisma.franchise.findUnique({ where: { id: user.franchiseId }, select: { status: true } });
   if (franchise?.status === 'DELETED') throw new AppError('This franchise has been removed. Please contact the Super Admin.', 403);
+  if (franchise && franchise.status !== 'ACTIVE') throw new AppError('This franchise is inactive. Please contact the Super Admin.', 403);
 }
 
 export class AuthService {

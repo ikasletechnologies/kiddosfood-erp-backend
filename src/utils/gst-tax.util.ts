@@ -141,18 +141,25 @@ export function computeGstFromRate(
 /**
  * Resolves our own (seller's) GST registration state — the one canonical
  * path every caller must use.
+ * A branch that has its own GSTIN sells from that GSTIN's state; otherwise
  * SettingsService.getCompanyProfile().state is the authoritative source.
  * Never fall back to Franchise.location for GST state classification.
  */
 export async function resolveSellerState(franchiseId?: string | null): Promise<string | null> {
   const { SettingsService } = require('../modules/settings/settings.service');
+  // A branch with its own GSTIN is a separate registration in that GSTIN's state.
+  if (franchiseId) {
+    const branch = await prisma.franchise.findUnique({ where: { id: franchiseId }, select: { isHQ: true, gstNumber: true } });
+    const own = branch && !branch.isHQ ? getStateFromGstin(branch.gstNumber) : null;
+    if (own) return own;
+  }
   const profile = await SettingsService.getCompanyProfile();
   if (profile?.state && typeof profile.state === 'string' && profile.state.trim()) {
     return profile.state.trim();
   }
 
   // Fallback to structured state derived from profile GSTIN
-  const gstin = profile?.gstNumber || profile?.gstin;
+  const gstin = profile?.gstin || profile?.gstNumber;
   if (gstin && typeof gstin === 'string') {
     const derived = getStateFromGstin(gstin);
     if (derived) return derived;

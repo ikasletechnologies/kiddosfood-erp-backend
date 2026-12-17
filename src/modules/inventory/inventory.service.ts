@@ -704,7 +704,7 @@ export class InventoryService {
   // this validates the count, serializes concurrent adjustments of the same
   // item with a row lock, and writes an audit record in the same transaction.
   static async adjustStock(
-    data: { itemId: string; newQuantity: number; unit?: string; note?: string; userId?: string; actor?: AuditActor },
+    data: { itemId: string; newQuantity: number; unit?: string; note?: string; userId?: string; actor?: AuditActor; decreaseOnly?: boolean },
     externalTx?: any
   ) {
     if (typeof data.newQuantity !== 'number' || !Number.isFinite(data.newQuantity) || data.newQuantity < 0) {
@@ -717,6 +717,9 @@ export class InventoryService {
       const computedStock = await this.computeStock(data.itemId, tx);
       const difference = data.newQuantity - computedStock;
       if (difference === 0) return { message: 'No change needed' };
+      if (data.decreaseOnly && difference > 0) {
+        throw new AppError('A branch cannot add stock by adjustment. Stock comes from HQ: send a product request, or ask the Super Admin to correct this count.', 403);
+      }
 
       await writeAuditLog(tx, {
         module: 'INVENTORY',

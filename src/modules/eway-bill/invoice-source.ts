@@ -44,8 +44,8 @@ export class InvoiceEwbSource {
     const warnings: string[] = [];
     const supplier = order.partyType === 'FRANCHISE' ? await db.franchise.findFirst({where:{isHQ:true},include:{primaryWarehouse:true}}) || order.franchise : order.franchise;
     const hq = supplier?.isHQ;
-    const fromGstin = hq ? String(profile.gstNumber || profile.gstin || '').toUpperCase() : '';
-    if (!hq) warnings.push('Branch GSTIN, state and PIN are not stored in the branch master. Verify and enter the supplier registration for this shipment.');
+    const fromGstin = String((hq ? profile.gstin || profile.gstNumber : supplier?.gstNumber) || '').toUpperCase();
+    if (!hq && !fromGstin) warnings.push('This branch has no GSTIN saved. Ask the Super Admin to add it in Franchise Management before generating.');
     const shipping = party?.shippingAddress || party?.address || party?.location || '';
     const billing = party?.address || party?.location || '';
     const differentShip = !!party?.shippingAddress && party.shippingAddress !== billing;
@@ -53,14 +53,15 @@ export class InvoiceEwbSource {
     const toStateCode = gstState(toGstin) || Number(code(party?.state)) || null;
     const actualTo = Number(code(order.stateOfSupply)) || (!differentShip ? Number(code(party?.state)) || toStateCode : null);
     if (differentShip && !actualTo) warnings.push('Shipping address differs from billing. Confirm the actual ship-to state and PIN before validation.');
-    if (order.partyType === 'FRANCHISE') warnings.push('Recipient franchise registration and shipment address must be verified; the supplier GSTIN is never copied to the franchise.');
+    if (order.partyType === 'FRANCHISE' && !party?.gstNumber) warnings.push('Recipient franchise registration and shipment address must be verified; the supplier GSTIN is never copied to the franchise.');
     const lotIds = order.orderItems.map((l:any)=>l.inventoryBatchId).filter(Boolean);
     const lots = lotIds.length ? await db.inventoryBatch.findMany({where:{id:{in:lotIds}},include:{warehouse:true}}) : [];
     const warehouses = [...new Map(lots.filter((l:any)=>l.warehouse).map((l:any)=>[l.warehouse.id,l.warehouse])).values()] as any[];
     const dispatch = warehouses.length === 1 ? warehouses[0] : supplier?.primaryWarehouse;
     if (warehouses.length > 1) warnings.push('Invoice spans multiple warehouses. Use the appropriate delivery challan for each physical movement.');
-    const fromAddr1 = dispatch?.location || (hq ? profile.address : supplier?.location) || '';
+    const fromAddr1 = dispatch?.location || (hq ? profile.address : supplier?.address || supplier?.location) || '';
     const fromStateCode = gstState(fromGstin) || (hq ? Number(code(profile.state)) || null : null);
+    const ownAddr = hq ? profile.address : supplier?.address || supplier?.location;
     const actFrom = fromAddr1 && hq && fromAddr1 !== profile.address ? null : fromStateCode;
     if (fromAddr1 && !actFrom) warnings.push('Confirm actual dispatch-from state and PIN for the selected warehouse.');
     const inter = !!fromStateCode && !!(Number(code(order.stateOfSupply)) || toStateCode) && fromStateCode !== (Number(code(order.stateOfSupply)) || toStateCode);
@@ -90,8 +91,8 @@ export class InvoiceEwbSource {
     return { invoice, warnings, splitMovement, relatedIds, payload: {
       sourceType:'SALE_INVOICE',sourceId:invoice.id,docNo:order.invoiceNum,docDate:new Date(new Date(order.createdAt).getTime()+330*60000).toISOString().slice(0,10),
       ...classification,subSupplyDesc:classification.subSupplyType === '8' ? 'Verify source type' : '',transactionType:hq && profile.address && fromAddr1 !== profile.address ? (differentShip?4:3) : (differentShip?2:1),
-      fromGstin,fromTradeName:hq?(profile.legalName || profile.companyName || supplier?.name || ''):supplier?.name || '',fromAddr1,fromAddr2:'',fromPlace:hq && fromAddr1===profile.address ? profile.city || '' : '',fromPincode:hq && fromAddr1===profile.address ? String(profile.pincode || ''):'',fromStateCode,actFromStateCode:actFrom,
-      toGstin,toTradeName:party?.name || order.customerName || '',toAddr1:shipping,toAddr2:'',toPlace:differentShip?'':party?.city || party?.district || '',toPincode:differentShip?'':party?.pincode || '',toStateCode,actToStateCode:actualTo,
+      fromGstin,fromTradeName:hq?(profile.legalName || profile.companyName || supplier?.name || ''):supplier?.name || '',fromAddr1,fromAddr2:'',fromPlace:fromAddr1===ownAddr ? (hq ? profile.city : supplier?.location) || '' : '',fromPincode:fromAddr1===ownAddr ? String((hq ? profile.pincode : supplier?.pincode) || ''):'',fromStateCode,actFromStateCode:actFrom,
+      toGstin,toTradeName:party?.name || order.customerName || '',toAddr1:shipping,toAddr2:'',toPlace:differentShip?'':party?.city || party?.district || (order.partyType === 'FRANCHISE' ? party?.location : '') || '',toPincode:differentShip?'':party?.pincode || '',toStateCode,actToStateCode:actualTo,
       otherValue:round(invoice.finalAmount-taxable-tax),transMode:'1',transDistance:0,vehicleType:'R',items,gstInterState:inter,
       warnings,requiresMovementSource:splitMovement,sourceSummary:{invoiceId:invoice.id,orderId:order.id,invoiceAmount:invoice.finalAmount,billingAddress:billing,shippingAddress:shipping,phone:party?.phone || party?.contactNum || '',email:party?.email || '',supplierPhone:hq?profile.phone || '':supplier?.contactNum || '',supplierEmail:hq?profile.email || '':'',movementSources:challans.map((c:any)=>({id:c.id,docNo:c.challanNumber,status:c.status}))}
     }};

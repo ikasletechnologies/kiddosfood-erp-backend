@@ -16,7 +16,7 @@ const handle = (fn: (req: Request, user: any) => Promise<any>) =>
   };
 
 export class EWayBillController {
-  static masters = handle(async () => ({
+  static masters = handle(async (_req, user) => ({
     subSupplyTypes: SUB_SUPPLY_TYPES,
     supplyDocMatrix: SUPPLY_DOC_MATRIX,
     docTypes: DOC_TYPES,
@@ -28,7 +28,7 @@ export class EWayBillController {
     generationAvailable: ewbGateway().configured(),
     generationTestMode: ewbGateway().testMode,
     generationMessage: ewbGateway().configurationMessage(),
-    consignor: await EWayBillService.consignorDefaults(),
+    consignor: await EWayBillService.consignorDefaults(user.role === 'SUPER_ADMIN' ? null : user.franchiseId),
   }));
 
   static list = handle((req, user) => EWayBillService.list(user, req.query as any));

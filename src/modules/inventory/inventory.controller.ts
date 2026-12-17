@@ -115,7 +115,8 @@ export class InventoryController {
         unit,
         note,
         userId: user?.userId,
-        actor: actorFromUser(user)
+        actor: actorFromUser(user),
+        decreaseOnly: user?.role !== 'SUPER_ADMIN'
       });
       res.json(result);
     } catch (error: any) {

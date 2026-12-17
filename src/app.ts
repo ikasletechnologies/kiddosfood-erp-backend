@@ -223,25 +223,26 @@ app.get('/api/recipe-imports/:id', authenticate, authorizeRole(['SUPER_ADMIN']),
 app.post('/api/recipe-imports/:id/recipes/:key/confirm', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeImportController.confirm);
 app.post('/api/recipe-imports/:id/recipes/:key/skip', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeImportController.skip);
 
-// Production Workflow
-app.get('/api/production/history', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getHistory);
-app.get('/api/production/cartons', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), CartonController.getAll);
+// Production Workflow — HQ only. A branch never produces: its finished stock
+// comes from HQ against a product request / order.
+app.get('/api/production/history', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getHistory);
+app.get('/api/production/cartons', authenticate, authorizeRole(['SUPER_ADMIN']), CartonController.getAll);
 app.post('/api/production/cartons', authenticate, authorizeRole(['SUPER_ADMIN']), CartonController.create);
 app.post('/api/production/batch', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.startBatch);
 app.post('/api/production/plan/preview', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.previewPlan);
 app.post('/api/production/plan/start', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.startPlanned);
 app.post('/api/production/:id/stop', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.stopBatch);
 app.patch('/api/production/:id/stage', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.advanceStage);
-app.get('/api/production/:id/stage-history', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getStageHistory);
-app.get('/api/production/completion-settings', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getCompletionSettings);
+app.get('/api/production/:id/stage-history', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getStageHistory);
+app.get('/api/production/completion-settings', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getCompletionSettings);
 app.get('/api/production/lot-options', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getLotOptions);
-app.get('/api/production/costing-settings', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getCostingSettings);
+app.get('/api/production/costing-settings', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getCostingSettings);
 app.put('/api/production/costing-settings/default-expenses', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.setDefaultRecipeExpenses);
-app.get('/api/production/batches/:id/cost-summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getBatchCostSummary);
+app.get('/api/production/batches/:id/cost-summary', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getBatchCostSummary);
 app.post('/api/production/batches/:id/packaging-cost-preview', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.previewPackagingCost);
 app.get('/api/production/packaging/sku-check', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.checkPackagingSku);
 app.post('/api/production/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.approveBatch);
-app.get('/api/production/batches', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res) => {
+app.get('/api/production/batches', authenticate, authorizeRole(['SUPER_ADMIN']), async (req, res) => {
   try {
     const { ProductionService } = await import('./modules/production/production.service');
     const user = (req as any).user;
@@ -255,8 +256,8 @@ app.get('/api/production/batches', authenticate, authorizeRole(['SUPER_ADMIN', '
     res.json(batches);
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
-app.get('/api/production/batches-all', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getAllBatches);
-app.get('/api/production/batches-pending-qc', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getPendingQC);
+app.get('/api/production/batches-all', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getAllBatches);
+app.get('/api/production/batches-pending-qc', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getPendingQC);
 app.post('/api/production/batches/:id/qc', authenticate, authorizeRole(['SUPER_ADMIN']), requireProductionFeature('qc'), ProductionController.inspectBatch);
 app.post('/api/production/batches/:id/package', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.startPackaging);
 // Simplified workflow: one-step Packaging & Confirmation, and release of legacy
@@ -268,14 +269,14 @@ app.post('/api/production/batches/:id/waste-balance', authenticate, authorizeRol
 app.post('/api/production/packagings/:id/confirm', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.confirmPackaging);
 app.post('/api/production/packagings/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.cancelPackaging);
 app.put('/api/production/packagings/:id/verify', authenticate, authorizeRole(['SUPER_ADMIN']), requireProductionFeature('labels'), ProductionController.savePackagingVerification);
-app.get('/api/production/packagings', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getPackagings);
+app.get('/api/production/packagings', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getPackagings);
 // Batch Recall — eligibility/state are shared source of truth for both the
 // registry list and the inspector panel; mutation endpoints are transactional
 // and idempotent (see recall.service.ts).
-app.get('/api/production/batches/:id/recall/eligibility', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.getEligibility);
-app.get('/api/production/batches/:id/recall', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.getState);
+app.get('/api/production/batches/:id/recall/eligibility', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.getEligibility);
+app.get('/api/production/batches/:id/recall', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.getState);
 // Recall Details: batch, per-SKU quantities, locations, activity, audit trail.
-app.get('/api/production/batches/:id/recall/details', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.getDetails);
+app.get('/api/production/batches/:id/recall/details', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.getDetails);
 // Decisions that change stock or end a recall are SUPER_ADMIN only.
 app.post('/api/production/batches/:id/recall/dispose', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.dispose);
 app.post('/api/production/batches/:id/recall/reconcile', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.reconcile);
@@ -283,15 +284,15 @@ app.post('/api/production/batches/:id/recall/reconcile', authenticate, authorize
 // is already in progress stay available so it can always be completed or
 // cancelled — gating them could leave a batch blocked from sale indefinitely.
 app.post('/api/production/batches/:id/recall/initiate', authenticate, authorizeRole(['SUPER_ADMIN']), requireProductionFeature('recall'), RecallController.initiate);
-app.post('/api/production/batches/:id/recall/locate-distribution', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.locateDistribution);
-app.post('/api/production/batches/:id/recall/block-sales', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.blockSales);
-app.post('/api/production/batches/:id/recall/generate-report', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.generateReport);
-app.post('/api/production/batches/:id/recall/collect-return', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.collectReturn);
+app.post('/api/production/batches/:id/recall/locate-distribution', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.locateDistribution);
+app.post('/api/production/batches/:id/recall/block-sales', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.blockSales);
+app.post('/api/production/batches/:id/recall/generate-report', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.generateReport);
+app.post('/api/production/batches/:id/recall/collect-return', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.collectReturn);
 app.post('/api/production/batches/:id/recall/complete', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.complete);
 app.post('/api/production/batches/:id/recall/cancel', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.cancel);
-app.get('/api/production/recalls', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.list);
-app.get('/api/production/recalls/quarantine-summary', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), RecallController.quarantineSummary);
-app.get('/api/production/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductionController.getOne);
+app.get('/api/production/recalls', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.list);
+app.get('/api/production/recalls/quarantine-summary', authenticate, authorizeRole(['SUPER_ADMIN']), RecallController.quarantineSummary);
+app.get('/api/production/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.getOne);
 app.patch('/api/production/:id/status', authenticate, authorizeRole(['SUPER_ADMIN']), ProductionController.updateStatus);
 // Logistics (Stock Requests & Transfers)
 app.get('/api/logistics/requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), LogisticsController.getRequests);
@@ -486,7 +487,7 @@ app.get('/api/grn', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN
 app.get('/api/grn/generate-lot-number', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.generateLotNumber);
 app.get('/api/grn/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.getById);
 app.get('/api/grn/po/:poId/remaining', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.getRemainingQuantities);
-app.post('/api/grn/from-po/:poId', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), GRNController.createFromPO);
+app.post('/api/grn/from-po/:poId', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.createFromPO);
 app.patch('/api/grn/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.approve);
 app.patch('/api/grn/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN']), GRNController.cancel);
 
@@ -778,7 +779,7 @@ app.get('/api/purchase/returns', authenticate, authorizeRole(['SUPER_ADMIN']), P
 app.post('/api/purchase/returns', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.createPurchaseReturn);
 app.patch('/api/purchase/returns/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.updatePurchaseReturn);
 
-app.post('/api/purchase/requisitions', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PurchaseController.createRequisition);
+app.post('/api/purchase/requisitions', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.createRequisition);
 
 // ─── Purchase Requests (HQ Internal) ───────────────────────────────────────────
 app.get('/api/purchase-requests', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseRequestController.getAll);

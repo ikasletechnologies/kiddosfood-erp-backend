@@ -203,11 +203,14 @@ export class EWayBillService {
     return { draft, active, expiringSoon, expired, cancelled, activeValue: round2(activeValue._sum.totInvValue || 0) };
   }
 
-  // Consignor defaults — the company profile (Settings → Company).
-  static async consignorDefaults() {
+  // Consignor defaults — the company profile (Settings → Company), or the
+  // branch's own registration when the branch is the one sending.
+  static async consignorDefaults(franchiseId?: string | null) {
     const saved = await prisma.systemSetting.findUnique({where:{key:'COMPANY_PROFILE'}});
     let p:any={}; try {p=JSON.parse(saved?.value || '{}');} catch {}
-    const gstin = String(p.gstNumber || p.gstin || '').toUpperCase();
+    const branch = franchiseId ? await prisma.franchise.findUnique({ where: { id: franchiseId } }) : null;
+    if (branch && !branch.isHQ) p = { gstin: branch.gstNumber, legalName: branch.name, address: branch.address || branch.location, city: branch.location, pincode: branch.pincode };
+    const gstin = String(p.gstin || p.gstNumber || '').toUpperCase();
     const stateCode = stateCodeFromGstin(gstin) ?? stateCodeFromName(p.state);
     return {
       fromGstin: gstin,
@@ -271,7 +274,7 @@ export class EWayBillService {
   // into the form; nothing is persisted until the user saves.
   static async prefill(user: TokenPayload, sourceType: string, sourceId: string) {
     if (sourceType === 'SALE_INVOICE') return (await InvoiceEwbSource.mapping(user,sourceId)).payload;
-    const from = await this.consignorDefaults();
+    let from = await this.consignorDefaults(user.role === 'SUPER_ADMIN' ? null : user.franchiseId);
     const base: any = {
       sourceType, sourceId,
       supplyType: 'O', subSupplyType: '1', subSupplyDesc: '', docType: 'INV', transactionType: 1,
@@ -297,13 +300,15 @@ export class EWayBillService {
       if (!dc) throw new AppError('Delivery challan not found', 404);
       if (user.role !== 'SUPER_ADMIN' && dc.sourceFranchiseId !== user.franchiseId && dc.franchiseId !== user.franchiseId) throw new AppError('Forbidden',403);
       if (dc.status === 'CANCELLED') throw new AppError('Delivery challan is cancelled',409);
+      Object.assign(base, await this.consignorDefaults(dc.sourceFranchiseId));
       base.docType = 'CHL';
       base.subSupplyType = '8';
       base.subSupplyDesc = 'Delivery Challan';
       base.docNo = dc.challanNumber;
       base.docDate = dc.challanDate;
       base.vehicleNo = dc.vehicleNo || '';
-      fillParty(dc.customer || dc.dealer);
+      const buyer = !dc.customer && !dc.dealer && dc.franchiseId ? await prisma.franchise.findUnique({ where: { id: dc.franchiseId } }) : null;
+      fillParty(dc.customer || dc.dealer || (buyer && { ...buyer, address: buyer.address || buyer.location, city: buyer.location }));
       const ids = dc.items.map(i => i.productId).filter(Boolean) as string[];
       const [products, invItems] = await Promise.all([
         prisma.product.findMany({ where: { id: { in: ids } }, select: { id: true, hsnCode: true } }),
@@ -318,17 +323,23 @@ export class EWayBillService {
       const t = await prisma.stockTransfer.findUnique({ where: { id: sourceId }, include: { fromBranch: true, toBranch: true, items: { include: { inventoryItem: true } } } });
       if (!t) throw new AppError('Stock transfer not found', 404);
       if (user.role !== 'SUPER_ADMIN' && t.fromBranchId !== user.franchiseId) throw new AppError('Forbidden', 403);
-      // Branch transfer under the same GSTIN: Outward / For Own Use / Delivery Challan.
+      // Stock moving between our own places: Outward / For Own Use / Delivery Challan.
+      // HQ and each branch are named with their own registration.
+      from = await this.consignorDefaults(t.fromBranchId);
+      const to = await this.consignorDefaults(t.toBranchId);
+      Object.assign(base, from);
       base.docType = 'CHL';
       base.subSupplyType = '5';
       base.docNo = `ST-${t.id.slice(0, 8).toUpperCase()}`;
       base.docDate = t.createdAt;
       base.fromPlace = t.fromBranch?.location || base.fromPlace;
-      base.toGstin = from.fromGstin || 'URP';
-      base.toTradeName = `${from.fromTradeName}${t.toBranch ? ` (${t.toBranch.name})` : ''}`;
-      base.toAddr1 = t.toBranch?.location || '';
-      base.toStateCode = from.fromStateCode;
-      base.actToStateCode = from.fromStateCode;
+      base.toGstin = to.fromGstin || 'URP';
+      base.toTradeName = to.fromTradeName;
+      base.toAddr1 = to.fromAddr1 || t.toBranch?.location || '';
+      base.toPlace = to.fromPlace;
+      base.toPincode = to.fromPincode;
+      base.toStateCode = to.fromStateCode;
+      base.actToStateCode = to.fromStateCode;
       base.items = t.items.map(i => ({
         productName: i.inventoryItem?.name || 'Item', hsnCode: i.inventoryItem?.hsnCode || '', quantity: i.quantity,
         qtyUnit: toUqc(i.inventoryItem?.unit), taxableAmount: round2(i.quantity * (i.inventoryItem?.costPrice || 0)),

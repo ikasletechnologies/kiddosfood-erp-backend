@@ -10,7 +10,7 @@ import {
   FieldValidationError,
   maskAadhaar,
   validateEmail,
-  validateKycFields,
+  validateKycFields, validateGstFields,
   validatePassword,
 } from './franchise.validation';
 
@@ -77,6 +77,7 @@ export class FranchiseService {
     if (adminUser && (adminUser.email || franchiseData.contactNum)) assertStrongPassword(adminUser.password);
     let kycColumns: Record<string, string | null> = {};
     let adminEmail = '';
+    const gst = validateGstFields(franchiseData);
     if (isBranch) {
       const { data: kyc, errors } = validateKycFields({ aadhaarNumber, panNumber });
       adminEmail = typeof adminUser?.email === 'string' ? adminUser.email.trim() : '';
@@ -85,6 +86,7 @@ export class FranchiseService {
       if (emailError) errors.email = emailError;
       const passwordError = validatePassword(adminUser?.password);
       if (passwordError) errors.password = passwordError;
+      Object.assign(errors, gst.errors);
       if (Object.keys(errors).length) throw new FieldValidationError(errors);
 
       kycColumns = {
@@ -126,7 +128,8 @@ export class FranchiseService {
             status: franchiseData.status || 'ACTIVE',
             isHQ: franchiseData.isHQ ?? false,
             dashboardPassword: dashboardPasswordHash,
-            ...kycColumns
+            ...kycColumns,
+            ...(isBranch ? gst.data : {})
           }
         });
 
@@ -191,6 +194,9 @@ export class FranchiseService {
         ownerName: true,
         contactNum: true,
         panNumber: true,
+        gstNumber: true,
+        address: true,
+        pincode: true,
         aadhaarLast4: true,
         status: true,
         outstandingAmount: true,
@@ -285,7 +291,7 @@ export class FranchiseService {
       contactNum: input.contactNum,
       status: input.status
     };
-    for(const key of ['aadhaarEncrypted','aadhaarLast4','panNumber']) if(input[key]!==undefined)data[key]=input[key];
+    for(const key of ['aadhaarEncrypted','aadhaarLast4','panNumber','gstNumber','address','pincode']) if(input[key]!==undefined)data[key]=input[key];
     if (input.isHQ !== undefined) data.isHQ = input.isHQ;
     if (input.primaryWarehouseId !== undefined) data.primaryWarehouseId = input.primaryWarehouseId;
 

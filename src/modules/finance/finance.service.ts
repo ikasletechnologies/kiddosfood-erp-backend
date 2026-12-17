@@ -6882,6 +6882,7 @@ export class FinanceService {
       where: {
         status: 'COMPLETED',
         taxAmount: { not: null },
+        ...(franchiseId ? { procurementOrder: { franchiseId } } : {}),
         ...(partyId ? { vendorId: partyId } : {}),
         ...dateFilter
       },
@@ -6932,7 +6933,7 @@ export class FinanceService {
         _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
       }),
       prisma.purchaseReturn.aggregate({
-        where: { status: 'COMPLETED', taxAmount: { not: null }, ...dateFilter },
+        where: { status: 'COMPLETED', taxAmount: { not: null }, ...(franchiseId ? { procurementOrder: { franchiseId } } : {}), ...dateFilter },
         _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
       })
     ]);
@@ -7053,7 +7054,7 @@ export class FinanceService {
         _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
       }),
       prisma.purchaseReturn.aggregate({
-        where: { status: 'COMPLETED', taxAmount: { not: null }, createdAt: { gte: fyStart, lte: fyEnd } },
+        where: { status: 'COMPLETED', taxAmount: { not: null }, ...(franchiseId ? { procurementOrder: { franchiseId } } : {}), createdAt: { gte: fyStart, lte: fyEnd } },
         _sum: { taxableValue: true, cgst: true, sgst: true, igst: true, taxAmount: true }
       })
     ]);

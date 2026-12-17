@@ -167,6 +167,10 @@ model Franchise {
   aadhaarEncrypted   String?
   aadhaarLast4       String?
   panNumber          String?
+  // The branch's own GST registration. Its state comes from the GSTIN.
+  gstNumber          String?
+  address            String?
+  pincode            String?
   accounts           Account[]
   activityLogs       ActivityLog[]
   businessPartners   BusinessPartner[]

@@ -1,6 +1,7 @@
 import prisma from '../../lib/prisma';
 import {FINISHED_GOODS_LOW_STOCK_KEY,validateFinishedGoodsThreshold} from './finished-goods-low-stock';
 import { FranchiseService } from '../franchise/franchise.service';
+import { getStateFromGstin } from '../../utils/gst-tax.util';
 
 export class SettingsService {
   /**
@@ -44,8 +45,7 @@ export class SettingsService {
     // If profile has a GSTIN but no explicit state, derive state from GSTIN
     if (!profile.state) {
       if (profile.gstNumber || profile.gstin) {
-        const { getStateFromGstin } = require('../../utils/gst-tax.util');
-        const stateFromGstin = getStateFromGstin(profile.gstNumber || profile.gstin);
+        const stateFromGstin = getStateFromGstin(profile.gstin || profile.gstNumber);
         if (stateFromGstin) {
           profile.state = stateFromGstin;
         }
@@ -74,10 +74,40 @@ export class SettingsService {
   }
 
   /**
+   * Who is the seller on a document: HQ is the company profile, a branch is its
+   * own registration. HQ's GSTIN is never printed on a branch's bill.
+   */
+  static async getSellerProfile(franchiseId?: string | null) {
+    const profile = await this.getCompanyProfile();
+    const gstin = profile.gstin || profile.gstNumber || '';
+    const name = profile.name || profile.companyName || profile.legalName || '';
+    const hq = { ...profile, name, companyName: profile.companyName || name, gstin, gstNumber: gstin, isBranch: false };
+    if (!franchiseId) return hq;
+    const branch = await prisma.franchise.findUnique({ where: { id: franchiseId } });
+    if (!branch || branch.isHQ) return hq;
+    return {
+      name: branch.name,
+      companyName: branch.name,
+      legalName: branch.name,
+      gstin: branch.gstNumber || '',
+      gstNumber: branch.gstNumber || '',
+      // Until the branch's GSTIN is entered it is treated as being in HQ's state.
+      state: getStateFromGstin(branch.gstNumber) || hq.state,
+      address: branch.address || branch.location || '',
+      city: branch.location || '',
+      pincode: branch.pincode || '',
+      phone: branch.contactNum || '',
+      email: '',
+      isBranch: true,
+    };
+  }
+
+  /**
    * Update core company profile
    */
   static async updateCompanyProfile(data: any) {
-    const value = JSON.stringify(data);
+    // The settings screen edits `gstin`; `gstNumber` is the older key for the same value.
+    const value = JSON.stringify(data && data.gstin ? { ...data, gstNumber: data.gstin } : data);
     const setting = await this.setSetting('COMPANY_PROFILE', value, 'GENERAL', 'Enterprise Company Identity Data');
     try {
       return JSON.parse(setting.value);
