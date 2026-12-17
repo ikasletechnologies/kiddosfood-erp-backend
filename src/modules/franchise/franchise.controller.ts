@@ -79,14 +79,14 @@ export class FranchiseController {
       const { data: kyc, errors } = validateKycFields(kycInput);
       const gst = validateGstFields(req.body);
       Object.assign(errors, gst.errors);
-      const taken = await gstinConflict(gst.data.gstNumber, req.params.id);
-      if (taken && !errors.gstNumber) errors.gstNumber = taken;
       if (Object.keys(errors).length) throw new FieldValidationError(errors);
       if (actor.role !== 'SUPER_ADMIN' && gst.data.gstNumber !== undefined) {
         // The GSTIN goes on every tax invoice, so only HQ sets it.
         const current = await prisma.franchise.findUnique({ where: { id: req.params.id }, select: { gstNumber: true } });
         if ((current?.gstNumber ?? null) !== gst.data.gstNumber) return res.status(403).json({ error: 'Only a Super Admin can change the GSTIN' });
       }
+      const taken = await gstinConflict(gst.data.gstNumber, req.params.id);
+      if (taken) throw new FieldValidationError({ gstNumber: taken });
       Object.assign(updateData, gst.data);
       if (kyc.panNumber !== undefined) updateData.panNumber = kyc.panNumber;
       if (kyc.aadhaarNumber === null) {

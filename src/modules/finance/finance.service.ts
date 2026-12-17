@@ -3364,7 +3364,7 @@ export class FinanceService {
     };
 
     const whereClause: any = {
-      ...(filters.franchiseId ? { franchiseId: filters.franchiseId } : {}),
+      AND: [(await gstBooks(filters.franchiseId)).orders],
       ...((start || end) ? { createdAt: dateQuery } : {}),
       ...(filters.customerId ? { customerId: filters.customerId } : {}),
       ...(filters.paymentStatus ? { paymentStatus: filters.paymentStatus as any } : {})
@@ -3458,7 +3458,8 @@ export class FinanceService {
     };
 
     const whereClause: any = {
-      ...(filters.franchiseId ? { franchiseId: filters.franchiseId } : {}),
+      // HQ's own orders may carry no branch at all.
+      AND: [(await gstBooks(filters.franchiseId)).orders],
       ...((pStart || pEnd) ? { createdAt: poDateQuery } : {}),
       ...(filters.vendorId ? { vendorId: filters.vendorId } : {}),
       ...(filters.status ? { status: filters.status as any } : {}),

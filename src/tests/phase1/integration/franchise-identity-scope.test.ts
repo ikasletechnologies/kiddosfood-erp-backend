@@ -61,8 +61,8 @@ test('2. a branch can write stock down but never up', async () => {
 
 test('3. an inactive franchise cannot log in or refresh, and can again once active', async () => {
   const email = `${uid()}@t.local`;
-  const f = ok(await api('POST', '/api/franchise', sa, { name: `Br ${uid()}`, location: 'Kochi', ownerName: 'O', contactNum: String(9000000000 + Math.floor(Math.random() * 99999999)), gstNumber: KERALA.toLowerCase(), address: '1 MG Road', pincode: '682001', adminUser: { email, password: PASSWORD } }), 201);
-  assert.deepEqual([f.gstNumber, f.address, f.pincode], [KERALA, '1 MG Road', '682001']);
+  const f = ok(await api('POST', '/api/franchise', sa, { name: `Br ${uid()}`, location: 'Kochi', ownerName: 'O', contactNum: String(9000000000 + Math.floor(Math.random() * 99999999)), gstNumber: '32aaaaa1111a1z5', address: '1 MG Road', pincode: '682001', adminUser: { email, password: PASSWORD } }), 201);
+  assert.deepEqual([f.gstNumber, f.address, f.pincode], ['32AAAAA1111A1Z5', '1 MG Road', '682001']);
   const login = () => call(srv.base, 'POST', '/api/auth/login', undefined as any, { identifier: email, password: PASSWORD });
   ok(await login());
   ok(await api('PATCH', `/api/franchise/${f.id}`, sa, { status: 'INACTIVE' }));

@@ -53,8 +53,10 @@ test('C-04: the API refuses client-supplied GRN_REJECTION returns and client sta
   assert.equal(await vendorLedgerCount(), 0, 'no vendor ledger effect');
 });
 
-test('C-04: purchase return routes are HQ-only', async () => {
-  assert.equal((await call(srv.base, 'GET', '/api/purchase/returns', tokenFor(faA))).status, 403);
+test('C-04: a branch sees none of HQ\'s purchase returns and cannot return to HQ\'s vendor', async () => {
+  const list = await call(srv.base, 'GET', '/api/purchase/returns?franchiseId=all', tokenFor(faA));
+  assert.equal(list.status, 200);
+  assert.deepEqual(list.body, []);
   assert.equal((await call(srv.base, 'POST', '/api/purchase/returns', tokenFor(faA), { vendorId: vendor.id, reason: 'x', items: [] })).status, 403);
 });
 

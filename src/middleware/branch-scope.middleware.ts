@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import prisma from '../lib/prisma';
 import { AppError } from './error.middleware';
 import { assertCanActOnFranchise, isSuperAdmin, ActingUser } from '../utils/ownership.util';
+import { FranchiseService } from '../modules/franchise/franchise.service';
 
 /**
  * Keeps a franchise login inside its own franchise. A Super Admin passes
@@ -178,4 +179,20 @@ export const ownFranchiseOnly = (req: Request, _res: Response, next: NextFunctio
     if (req.body && typeof req.body === 'object' && 'franchiseId' in req.body) req.body.franchiseId = franchiseId;
   }
   next();
+};
+
+/**
+ * Management reports take a branch id or nothing for every branch. HQ's branch
+ * filter also sends 'hq' and 'all'. GST reports read those words themselves.
+ */
+export const reportBranch = async (req: Request, _res: Response, next: NextFunction) => {
+  try {
+    if (/^\/(gst|hsn-summary|sac)/.test(req.path)) return next();
+    if (req.query.franchiseId === 'all') delete req.query.franchiseId;
+    if (req.query.franchiseId === 'hq') {
+      const hq = await FranchiseService.getHqFranchiseOrNull();
+      if (hq) req.query.franchiseId = hq.id; else delete req.query.franchiseId;
+    }
+    next();
+  } catch (error) { next(error); }
 };

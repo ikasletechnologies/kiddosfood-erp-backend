@@ -283,13 +283,13 @@ test('Test 8: return lifecycle — dispatch, acknowledgement, credit and replace
   assert.equal(await stockOf(sugar.id), 99, 'returning rejected goods never deducts stock');
 });
 
-test('Test 9: permissions — franchise admin cannot post GRNs or move PO returns', async () => {
+test('Test 9: permissions — a franchise admin cannot post GRNs, move returns or see them on an HQ order', async () => {
   const { po, sugarLine } = await sugarOilPO();
   assert.equal((await call(srv.base, 'POST', `/api/purchase-orders/${po.id}/grns`, tokenFor(fa), { items: [inspect(sugarLine, 10, 0)] })).status, 403);
   const ok = await receive(po.id, { items: [inspect(sugarLine, 10, 1)] });
   const ret = await prisma.purchaseReturn.findUniqueOrThrow({ where: { goodsReceiptId: ok.body.grn.id } });
   assert.equal((await returnStep(ret.id, { status: 'APPROVED' }, fa)).status, 403);
-  assert.equal((await call(srv.base, 'GET', `/api/purchase/returns?procurementOrderId=${po.id}`, tokenFor(fa))).status, 403);
+  assert.deepEqual((await call(srv.base, 'GET', `/api/purchase/returns?procurementOrderId=${po.id}`, tokenFor(fa))).body, []);
   assert.equal((await call(srv.base, 'GET', `/api/purchase-orders/${po.id}/summary`, tokenFor(fa))).status, 403);
 });
 

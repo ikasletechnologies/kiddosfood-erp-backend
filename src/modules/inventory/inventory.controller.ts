@@ -283,6 +283,9 @@ export class InventoryController {
       });
 
       const forGRN = req.query.forGRN === 'true';
+      // HQ working in one branch's books picks that branch's warehouse.
+      const asked = req.query.franchiseId as string | undefined;
+      const branchId = asked && asked !== 'hq' && asked !== 'all' ? asked : null;
 
       const result = warehouses
         .map((w: any) => {
@@ -302,6 +305,7 @@ export class InventoryController {
           };
         })
         .filter((w: any) => {
+          if (branchId) return w.franchiseId === branchId;
           if (scope === 'FRANCHISE') return w.isFranchise;
           if (forGRN || scope === 'HQ' || !scope) return w.isCentral;
           return false;

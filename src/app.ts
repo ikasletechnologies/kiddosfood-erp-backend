@@ -63,7 +63,7 @@ import FranchiseDocumentRoutes from './modules/franchise/franchise-document.rout
 import {documentJsonLimit} from './modules/franchise/franchise-document.validation';
 import bcrypt from 'bcryptjs';
 import prisma from './lib/prisma';
-import { fromBody, ownFranchiseOnly, ownParty, ownPurchaseRefs, owns } from './middleware/branch-scope.middleware';
+import { fromBody, ownFranchiseOnly, ownParty, ownPurchaseRefs, owns, reportBranch } from './middleware/branch-scope.middleware';
 
 console.log('📦 BACKEND APP INITIALIZING...');
 
@@ -355,6 +355,7 @@ app.post('/api/cheques', authenticate, authorizeRole(['FRANCHISE_ADMIN']), Chequ
 app.patch('/api/cheques/:id/status', authenticate, authorizeRole(['FRANCHISE_ADMIN']), owns('cheque'), ChequeController.updateStatus);
 
 // Phase 5 & 7 Reports (Consolidated)
+app.use('/api/reports', reportBranch);
 app.get('/api/reports/sales', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getSalesReport);
 app.get('/api/reports/purchases', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getPurchasesReport);
 app.get('/api/reports/daybook', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.getDayBookReport);

@@ -59,7 +59,7 @@ export class RawMaterialsController {
       const franchiseFilter = DataIsolator.getFranchiseFilter(user);
       // HQ sees its own items; one branch (?franchiseId=<id>) or every branch (?franchiseId=all) on request.
       const asked = req.query.franchiseId as string | undefined;
-      const franchiseId = franchiseFilter.franchiseId ?? (asked === 'all' ? undefined : asked || (await FranchiseService.getHqFranchiseOrNull())?.id);
+      const franchiseId = franchiseFilter.franchiseId ?? (asked === 'all' ? undefined : (asked !== 'hq' && asked) || (await FranchiseService.getHqFranchiseOrNull())?.id);
       const includeInactive = req.query.includeInactive === 'true';
       // Callers picking a material to buy or to use as a recipe ingredient
       // (Purchase Orders, GRN's "Add Material", Recipe builder) pass this to

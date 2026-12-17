@@ -210,3 +210,25 @@ test('7. two branches may use the same vendor bill number; one vendor may not', 
   const po = await prisma.procurementOrder.findUniqueOrThrow({ where: { id: first.poId } });
   assert.equal(po.franchiseId, a.franchise.id);
 });
+
+test('8. HQ\'s branch filter: hq, one branch, all', async () => {
+  const has = (rows: any[], x: any) => rows.some(r => r.id === x.id);
+  for (const url of ['/api/raw-materials', '/api/accounts']) {
+    const pick = (x: Books) => url === '/api/accounts' ? x.account : x.material;
+    const seen = async (q: string, user = sa) => { const rows = ok(await api('GET', url + q, user)); return [hq, a, b].map(x => has(rows, pick(x))); };
+    assert.deepEqual(await seen(''), [true, false, false], url);
+    assert.deepEqual(await seen('?franchiseId=hq'), [true, false, false], url);
+    assert.deepEqual(await seen(`?franchiseId=${a.franchise.id}`), [false, true, false], url);
+    assert.deepEqual(await seen('?franchiseId=all'), [true, true, true], url);
+    assert.deepEqual(await seen('?franchiseId=all', b.user), [false, false, true], url);
+  }
+  const warehouses = async (q: string, user = sa) => ok(await api('GET', `/api/warehouses${q}`, user)).map((w: any) => w.id);
+  assert.deepEqual(await warehouses(`?franchiseId=${a.franchise.id}`), [a.warehouse.id]);
+  assert.deepEqual(await warehouses(`?franchiseId=${a.franchise.id}`, b.user), [b.warehouse.id]);
+  assert.ok(!(await warehouses('?franchiseId=hq')).includes(a.warehouse.id));
+  const bought = async (q: string, user = sa) => { const r = ok(await api('GET', `/api/reports/purchases${q}`, user)); const t = JSON.stringify(r); return [hq, a, b].map(x => t.includes(x.po.poNumber)); };
+  assert.deepEqual(await bought('?franchiseId=hq&limit=1000'), [true, false, false]);
+  assert.deepEqual(await bought(`?franchiseId=${a.franchise.id}&limit=1000`), [false, true, false]);
+  assert.deepEqual(await bought('?franchiseId=all&limit=1000'), [true, true, true]);
+  assert.deepEqual(await bought('?franchiseId=all&limit=1000', a.user), [false, true, false]);
+});
