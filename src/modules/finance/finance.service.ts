@@ -346,6 +346,11 @@ export function resolvePaymentDate(value: unknown): Date | undefined {
   return d;
 }
 
+const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+/** How money moves on an account of this type (BANK is an account type, not a payment mode). */
+const modeOfAccount = (type: string): any => (type === 'BANK' ? 'BANK_TRANSFER' : type);
+
 /** The screens send "BANK TRANSFER"; the stored value is BANK_TRANSFER. */
 function expensePaymentMode(mode: unknown): PaymentMode {
   const key = String(mode || 'CASH').trim().toUpperCase().replace(/\s+/g, '_');
@@ -1564,44 +1569,13 @@ export class FinanceService {
     };
   }
 
+  // TCS is never charged or stored on a bill, so there is nothing to report:
+  // this used to show a made-up 1% on every sale (see the TDS notes below).
   static async getTcsReceivableData(franchiseIdOrFilters?: any, startDateParam?: string, endDateParam?: string) {
-    const { franchiseId, startDate, endDate } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
-    const { start, end } = parseInclusiveDates(startDate, endDate);
-    const dateFilter = (start || end) ? {
-      createdAt: {
-        ...(start ? { gte: start } : {}),
-        ...(end ? { lte: end } : {})
-      }
-    } : {};
-
-    const sales = await prisma.order.findMany({
-      where: {
-        ...(franchiseId ? { franchiseId } : {}),
-        ...dateFilter,
-        status: 'COMPLETED'
-      },
-      include: { customer: true },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    const data = sales.map(s => {
-      const tcsAmount = s.totalAmount * 0.01; // TCS 1%
-      return {
-        partyName: s.customer?.name || "Cash Customer",
-        billNo: s.invoiceNum,
-        totalValue: s.totalAmount,
-        amountPaid: s.totalAmount,
-        tcsAmount,
-        date: s.createdAt.toISOString(),
-        taxName: "TCS 1%",
-        rate: 1
-      };
-    });
-
-    const totalPurchaseWithTcs = data.reduce((acc, r) => acc + r.totalValue, 0);
-    const totalTcs = data.reduce((acc, r) => acc + r.tcsAmount, 0);
-
-    return { data, totalPurchaseWithTcs, totalTcs };
+    void franchiseIdOrFilters;
+    void startDateParam;
+    void endDateParam;
+    return { data: [] as any[], totalPurchaseWithTcs: 0, totalTcs: 0 };
   }
 
   // NOTE: There is no persisted TDS applicability/section/rate model anywhere in the
@@ -1630,44 +1604,13 @@ export class FinanceService {
     return { data: [] as any[], totalSaleWithTds: 0, totalTds: 0 };
   }
 
+  // TCS is never charged or stored on a bill, so there is nothing to report:
+  // this used to show a made-up 1% on every sale (see the TDS notes below).
   static async getForm27eqData(franchiseIdOrFilters?: any, startDateParam?: string, endDateParam?: string) {
-    const { franchiseId, startDate, endDate } = normalizeReportFilters(franchiseIdOrFilters, startDateParam, endDateParam);
-    const { start, end } = parseInclusiveDates(startDate, endDate);
-    const dateFilter = (start || end) ? {
-      createdAt: {
-        ...(start ? { gte: start } : {}),
-        ...(end ? { lte: end } : {})
-      }
-    } : {};
-
-    const sales = await prisma.order.findMany({
-      where: {
-        ...(franchiseId ? { franchiseId } : {}),
-        ...dateFilter,
-        status: 'COMPLETED'
-      },
-      include: { customer: true },
-      orderBy: { createdAt: 'desc' }
-    });
-
-    const data = sales.map(s => {
-      const tcsAmount = s.totalAmount * 0.01; // TCS 1%
-      return {
-        partyName: s.customer?.name || "Cash Customer",
-        invoiceNo: s.invoiceNum,
-        totalValue: s.totalAmount,
-        amountReceived: s.totalAmount,
-        tcsAmount,
-        date: s.createdAt.toISOString(),
-        taxName: "TCS 206C",
-        rate: 1
-      };
-    });
-
-    const totalSaleWithTcs = data.reduce((acc, r) => acc + r.totalValue, 0);
-    const totalTcs = data.reduce((acc, r) => acc + r.tcsAmount, 0);
-
-    return { data, totalSaleWithTcs, totalTcs };
+    void franchiseIdOrFilters;
+    void startDateParam;
+    void endDateParam;
+    return { data: [] as any[], totalSaleWithTcs: 0, totalTcs: 0 };
   }
 
 
@@ -2236,7 +2179,7 @@ export class FinanceService {
           type: 'INTERNAL_TRANSFER' as any,
           sourceModule: 'TRANSFER' as any,
           linkedDocType: 'TRANSFER' as any,
-          paymentMode: fromAcc.type as any,
+          paymentMode: modeOfAccount(fromAcc.type),
           status: 'PAID',
           accountId: fromAcc.id,
           transactionRef: `Transfer to ${toAcc.name}. ${data.note || ''}`,
@@ -2255,7 +2198,7 @@ export class FinanceService {
           type: 'INTERNAL_TRANSFER' as any,
           sourceModule: 'TRANSFER' as any,
           linkedDocType: 'TRANSFER' as any,
-          paymentMode: toAcc.type as any,
+          paymentMode: modeOfAccount(toAcc.type),
           status: 'PAID',
           accountId: toAcc.id,
           transactionRef: `Transfer from ${fromAcc.name}. ${data.note || ''}`,
@@ -3171,7 +3114,12 @@ export class FinanceService {
       // identical number — Order.invoiceNum is DB-unique, so that used to
       // fail the second save outright rather than silently duplicate it.
       const seq = await this.nextPaymentSequence(tx, `INV_${year}`);
-      const invoiceNum = data.invoiceNumber || `INV-${year}-${seq.toString().padStart(4, '0')}`;
+      // The invoice screen sends the typed number as `invoiceNum`.
+      const typedNumber = String(data.invoiceNumber || (data as any).invoiceNum || '').trim();
+      if (typedNumber && await tx.order.findUnique({ where: { invoiceNum: typedNumber }, select: { id: true } })) {
+        throw new AppError(`Invoice number ${typedNumber} is already used. Enter another number or leave it empty.`, 409);
+      }
+      const invoiceNum = typedNumber || `INV-${year}-${seq.toString().padStart(4, '0')}`;
 
       // Round-off is derived here, once, from the server-computed total — the
       // client only says whether it's on (roundOffEnabled). Previously the
@@ -3665,24 +3613,32 @@ export class FinanceService {
    * payments in the DB. When franchiseId is unscoped (SUPER_ADMIN), skip the
    * filter entirely instead of building a no-op relation-existence check.
    */
-  private static paymentFranchiseWhere(franchiseId?: string): any {
+  private static async paymentFranchiseWhere(franchiseId?: string): Promise<any> {
     if (!franchiseId) return {};
-    return {
-      OR: [
-        { account: { franchiseId } },
-        { order: { franchiseId } },
-        { AND: [{ accountId: null }, { orderId: null }] }
-      ]
-    };
+    const hq = await FranchiseService.getHqFranchiseOrNull(prisma);
+    const own = [{ account: { franchiseId } }, { accountId: null, order: { franchiseId } }];
+    // Payments tied to neither an account nor an order are HQ's: a branch must not see them.
+    return { OR: hq?.id === franchiseId ? [...own, { account: { franchiseId: null } }, { accountId: null, orderId: null }] : own };
   }
 
-  private static readonly PAYMENT_OUTFLOW_FILTER = {
+  /** Money that left: the stored direction, or for old rows without one, the kind of payment. */
+  private static readonly PAYMENT_OUTFLOW_FILTER: any = {
     OR: [
-      { entityType: 'VENDOR' },
-      { sourceModule: 'EXPENSE' },
-      { type: 'INTERNAL_TRANSFER' }
+      { flow: 'OUT' },
+      { flow: null, OR: [
+        { entityType: 'VENDOR' },
+        { sourceModule: 'EXPENSE' },
+        { type: 'INTERNAL_TRANSFER', OR: [{ paymentNumber: null }, { NOT: { paymentNumber: { endsWith: '-IN' } } }] }
+      ] }
     ]
   };
+
+  private static paymentDirection(p: any): 'IN' | 'OUT' {
+    return resolvePaymentFlow(p) || (p.entityType === 'VENDOR' || p.sourceModule === 'EXPENSE' ? 'OUT' : 'IN');
+  }
+
+  /** Money that really moved. Return credits are SUCCESS too but move none; a branch's payment to HQ does. */
+  private static readonly MONEY_MOVED: any = { OR: [{ status: 'PAID' }, { status: 'SUCCESS', sourceModule: 'FRANCHISE', accountId: { not: null } }] };
 
   static async getDayBookReport(filters: {
     franchiseId?: string;
@@ -3693,36 +3649,23 @@ export class FinanceService {
     page?: number;
     limit?: number;
   }) {
-    const franchiseWhere = this.paymentFranchiseWhere(filters.franchiseId);
+    const hq = await FranchiseService.getHqFranchiseOrNull(prisma);
+    const franchiseWhere = await this.paymentFranchiseWhere(filters.franchiseId);
     const { start, end } = parseInclusiveDates(filters.startDate, filters.endDate);
 
-    let openingBalance = 0;
-    if (start) {
-      const preInflows = await prisma.payment.aggregate({
-        where: {
-          ...franchiseWhere,
-          NOT: this.PAYMENT_OUTFLOW_FILTER,
-          createdAt: { lt: start },
-          status: 'PAID',
-          isCancelled: false
-        },
-        _sum: { paidAmount: true }
-      });
-
-      const preOutflows = await prisma.payment.aggregate({
-        where: {
-          AND: [franchiseWhere, this.PAYMENT_OUTFLOW_FILTER],
-          createdAt: { lt: start },
-          status: 'PAID',
-          isCancelled: false
-        },
-        _sum: { paidAmount: true }
-      });
-
-      const inflows = preInflows._sum.paidAmount || 0;
-      const outflows = preOutflows._sum.paidAmount || 0;
-      openingBalance = inflows - outflows;
-    }
+    // The books open with what the accounts held then: their balance now, less
+    // everything that moved on them since.
+    const accounts = await prisma.account.findMany({
+      where: filters.franchiseId ? { OR: [{ franchiseId: filters.franchiseId }, ...(hq?.id === filters.franchiseId ? [{ franchiseId: null }] : [])] } : {},
+      select: { id: true, balance: true }
+    });
+    const since = { AND: [{ accountId: { in: accounts.map(a => a.id) } }, this.MONEY_MOVED], isCancelled: false, ...(start ? { createdAt: { gte: start } } : {}) };
+    const [movedSince, outSince] = await Promise.all([
+      prisma.payment.aggregate({ where: since, _sum: { paidAmount: true } }),
+      prisma.payment.aggregate({ where: { AND: [since, this.PAYMENT_OUTFLOW_FILTER] }, _sum: { paidAmount: true } })
+    ]);
+    const openingBalance = round2(accounts.reduce((sum, a) => sum + a.balance, 0)
+      - (movedSince._sum.paidAmount || 0) + 2 * (outSince._sum.paidAmount || 0));
 
     const page = Math.max(1, Number(filters.page) || 1);
     const limit = Math.max(1, Math.min(1000, Number(filters.limit) || 50));
@@ -3734,15 +3677,14 @@ export class FinanceService {
     };
 
     const whereClause: any = {
-      ...franchiseWhere,
-      status: 'PAID',
+      AND: [franchiseWhere, this.MONEY_MOVED],
       isCancelled: false,
       ...((start || end) ? { createdAt: dateQuery } : {}),
       ...(filters.paymentMode ? { paymentMode: filters.paymentMode as any } : {}),
       ...(filters.voucherType ? { sourceModule: filters.voucherType as any } : {})
     };
 
-    const [totalCount, payments, rangeInAgg, rangeOutAgg] = await Promise.all([
+    const [totalCount, payments, rangeAllAgg, rangeOutAgg] = await Promise.all([
       prisma.payment.count({ where: whereClause }),
       prisma.payment.findMany({
         where: whereClause,
@@ -3760,7 +3702,7 @@ export class FinanceService {
         skip,
         take: limit
       }),
-      prisma.payment.aggregate({ where: { ...whereClause, NOT: this.PAYMENT_OUTFLOW_FILTER }, _sum: { paidAmount: true } }),
+      prisma.payment.aggregate({ where: whereClause, _sum: { paidAmount: true } }),
       prisma.payment.aggregate({ where: { AND: [whereClause, this.PAYMENT_OUTFLOW_FILTER] }, _sum: { paidAmount: true } })
     ]);
 
@@ -3773,7 +3715,7 @@ export class FinanceService {
     const expenseById = new Map(linkedExpenses.map(e => [e.id, e]));
 
     const data = await Promise.all(payments.map(async p => {
-      const flow = p.entityType === 'VENDOR' || p.sourceModule === 'EXPENSE' || p.type === 'INTERNAL_TRANSFER' ? 'OUT' : 'IN';
+      const flow = this.paymentDirection(p);
       let partyName = await this.resolvePartyName(p.entityType, p.entityId);
 
       if (!partyName) {
@@ -3839,13 +3781,13 @@ export class FinanceService {
       };
     }));
 
-    const rangeInflows = rangeInAgg._sum.paidAmount || 0;
     const rangeOutflows = rangeOutAgg._sum.paidAmount || 0;
+    const rangeInflows = round2((rangeAllAgg._sum.paidAmount || 0) - rangeOutflows);
 
     return {
       data,
       openingBalance,
-      closingBalance: openingBalance + rangeInflows - rangeOutflows,
+      closingBalance: round2(openingBalance + rangeInflows - rangeOutflows),
       totalDebit: rangeInflows,
       totalCredit: rangeOutflows,
       totalMoneyIn: rangeInflows,
@@ -3879,18 +3821,17 @@ export class FinanceService {
     };
 
     const whereClause: any = {
-      ...this.paymentFranchiseWhere(filters.franchiseId),
+      AND: [await this.paymentFranchiseWhere(filters.franchiseId), filters.status ? { status: filters.status } : this.MONEY_MOVED],
       isCancelled: false,
-      ...((txStart || txEnd) ? { createdAt: dateQuery } : {}),
-      ...(filters.status ? { status: filters.status } : { status: 'PAID' })
+      ...((txStart || txEnd) ? { createdAt: dateQuery } : {})
     };
 
     if (filters.type) {
       const isDebit = filters.type === 'DEBIT' || filters.type === 'IN';
-      whereClause.entityType = isDebit ? { not: 'VENDOR' } : 'VENDOR';
+      whereClause.AND.push(isDebit ? { OR: [{ flow: 'IN' }, { flow: null, NOT: { entityType: 'VENDOR' } }] } : this.PAYMENT_OUTFLOW_FILTER);
     }
 
-    const [totalCount, payments, inAgg, outAgg] = await Promise.all([
+    const [totalCount, payments, allAgg, outAgg] = await Promise.all([
       prisma.payment.count({ where: whereClause }),
       prisma.payment.findMany({
         where: whereClause,
@@ -3913,7 +3854,7 @@ export class FinanceService {
         skip,
         take: limit
       }),
-      prisma.payment.aggregate({ where: { ...whereClause, NOT: this.PAYMENT_OUTFLOW_FILTER }, _sum: { paidAmount: true } }),
+      prisma.payment.aggregate({ where: whereClause, _sum: { paidAmount: true } }),
       prisma.payment.aggregate({ where: { AND: [whereClause, this.PAYMENT_OUTFLOW_FILTER] }, _sum: { paidAmount: true } })
     ]);
 
@@ -3926,7 +3867,7 @@ export class FinanceService {
     const expenseById = new Map(linkedExpenses.map(e => [e.id, e]));
 
     const data = await Promise.all(payments.map(async p => {
-      const flow = p.entityType === 'VENDOR' || p.sourceModule === 'EXPENSE' || p.type === 'INTERNAL_TRANSFER' ? 'OUT' : 'IN';
+      const flow = this.paymentDirection(p);
       let partyName = await this.resolvePartyName(p.entityType, p.entityId);
 
       if (!partyName) {
@@ -3993,7 +3934,7 @@ export class FinanceService {
     }));
 
     const totalTransactionAmount = payments.reduce((s, p) => s + Number(p.order?.totalAmount ?? p.invoice?.totalAmount ?? p.vendorInvoice?.amount ?? p.paidAmount), 0);
-    const totalReceivedAmount = Number(inAgg._sum.paidAmount || 0);
+    const totalReceivedAmount = round2((allAgg._sum.paidAmount || 0) - (outAgg._sum.paidAmount || 0));
     const totalRemainingBalance = Math.max(0, totalTransactionAmount - totalReceivedAmount);
 
     return {
@@ -4001,7 +3942,7 @@ export class FinanceService {
       totalAmount: totalTransactionAmount,
       receivableAmount: totalReceivedAmount,
       balanceAmount: totalRemainingBalance,
-      totalDebit: inAgg._sum.paidAmount || 0,
+      totalDebit: totalReceivedAmount,
       totalCredit: outAgg._sum.paidAmount || 0,
       pagination: {
         page,
@@ -6585,7 +6526,7 @@ export class FinanceService {
       where: {
         accountId: { in: targetAccountIds },
         isCancelled: false,
-        status: 'PAID'
+        ...this.MONEY_MOVED
       },
       include: {
         account: true,
@@ -6595,16 +6536,7 @@ export class FinanceService {
       orderBy: { createdAt: 'asc' }
     });
 
-    const getPaymentDirection = (p: any): 'IN' | 'OUT' => {
-      if (p.entityType === 'CUSTOMER') return 'IN';
-      if (p.entityType === 'VENDOR') return 'OUT';
-      if (p.sourceModule === 'EXPENSE') return 'OUT';
-      if (p.type === 'INTERNAL_TRANSFER') {
-        if (p.paymentNumber && p.paymentNumber.endsWith('-IN')) return 'IN';
-        return 'OUT';
-      }
-      return (p.flow === 'OUT' || p.flow === 'EXPENSE') ? 'OUT' : 'IN';
-    };
+    const getPaymentDirection = (p: any) => this.paymentDirection(p);
 
     // Calculate initial base balance for each account before all historical payments
     const accountNetChange = new Map<string, number>();

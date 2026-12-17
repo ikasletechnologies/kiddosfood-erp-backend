@@ -4,6 +4,7 @@ import { IsolationUtil } from '../../utils/isolation.util';
 import { Request, Response } from 'express';
 import { FranchiseService } from './franchise.service';
 import { LogisticsService } from './logistics.service';
+import { ProductRequestService } from './product-request.service';
 import prisma from '../../lib/prisma';
 import { encryptField } from '../../lib/field-crypto';
 import { FieldValidationError, validateKycFields } from './franchise.validation';
@@ -203,64 +204,42 @@ export class FranchiseController {
 
   static async getProductRequests(req: Request, res: Response) {
     try {
-      const user = (req as any).user;
-      const where: any = { requestType: 'PRODUCT_REQUEST' };
-      Object.assign(where, IsolationUtil.getFranchiseFilter(user));
-
-      const requests = await prisma.franchiseRequest.findMany({
-        where,
-        include: { franchise: true },
-        orderBy: { createdAt: 'desc' },
-      });
-      res.json(requests);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
+      res.json(await ProductRequestService.list(IsolationUtil.getFranchiseFilter((req as any).user)));
+    } catch (error: any) { sendFranchiseError(res, error); }
   }
 
   static async createProductRequest(req: Request, res: Response) {
     try {
-      const { products } = req.body;
-      const franchiseId = await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body.franchiseId);
+      const franchiseId = await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body?.franchiseId);
       if (!franchiseId) return res.status(400).json({ error: 'A franchise is required for this request' });
-      const request = await prisma.franchiseRequest.create({
-        data: {
-          franchiseId,
-          requestType: 'PRODUCT_REQUEST',
-          status: 'PENDING',
-          details: { products },
-        },
-        include: { franchise: true },
-      });
-      res.status(201).json(request);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
+      res.status(201).json(await ProductRequestService.create(franchiseId, req.body));
+    } catch (error: any) { sendFranchiseError(res, error); }
   }
 
-  static async deleteProductRequest(req: Request, res: Response) {
+  static async approveProductRequest(req: Request, res: Response) {
     try {
-      const { count } = await prisma.franchiseRequest.deleteMany({ where: { id: req.params.id, ...IsolationUtil.getFranchiseFilter((req as any).user) } });
-      if (!count) return res.status(404).json({ error: 'Request not found' });
-      res.json({ message: 'Request deleted' });
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
+      res.json(await ProductRequestService.approve(req.params.id, req.body, (req as any).user.userId));
+    } catch (error: any) { sendFranchiseError(res, error); }
+  }
+
+  static async rejectProductRequest(req: Request, res: Response) {
+    try {
+      res.json(await ProductRequestService.reject(req.params.id, req.body?.rejectionReason, (req as any).user.userId));
+    } catch (error: any) { sendFranchiseError(res, error); }
+  }
+
+  /** Also serves DELETE: a request is kept as cancelled, not erased. */
+  static async cancelProductRequest(req: Request, res: Response) {
+    try {
+      const user = (req as any).user;
+      res.json(await ProductRequestService.cancel(req.params.id, user.role === 'SUPER_ADMIN' ? null : user.franchiseId || 'none', req.body?.cancellationReason));
+    } catch (error: any) { sendFranchiseError(res, error); }
   }
 
   static async updateProductRequest(req: Request, res: Response) {
     try {
-      const { status, adminResponse } = req.body;
-      const user = (req as any).user;
-      const request = await prisma.franchiseRequest.update({
-        where: { id: req.params.id },
-        data: { status, adminResponse, managedById: user.userId },
-        include: { franchise: true },
-      });
-      res.json(request);
-    } catch (error: any) {
-      res.status(500).json({ error: error.message });
-    }
+      res.json(await ProductRequestService.update(req.params.id, req.body, (req as any).user.userId));
+    } catch (error: any) { sendFranchiseError(res, error); }
   }
 
   static async verifyDashboardPassword(req: Request, res: Response) {

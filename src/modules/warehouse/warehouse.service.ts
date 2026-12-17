@@ -707,9 +707,74 @@ export class WarehouseService {
     userId?: string;
   }) {
     return prisma.$transaction(async (tx) => {
-      const bin = await tx.warehouseBin.findUnique({ where: { id: data.newBinId } });
+      const rawQty = data.quantity as unknown;
+      const quantity = (rawQty === null || rawQty === undefined || typeof rawQty === 'boolean' || (typeof rawQty === 'string' && rawQty.trim() === ''))
+        ? NaN
+        : Number(rawQty);
+      if (!Number.isFinite(quantity) || quantity <= 0) {
+        throw Object.assign(new Error('Quantity must be a finite number greater than zero.'), { status: 400 });
+      }
+      if (!data.warehouseId || !data.itemId || !data.newBinId) {
+        throw Object.assign(new Error('Warehouse, item, and bin are required.'), { status: 400 });
+      }
+
+      const lockedItems = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "InventoryItem" WHERE id = ${data.itemId} FOR UPDATE`;
+      if (!lockedItems.length) {
+        throw Object.assign(new Error('Inventory item not found.'), { status: 404 });
+      }
+
+      const [warehouse, bin, item] = await Promise.all([
+        tx.warehouse.findUnique({
+          where: { id: data.warehouseId },
+          include: { primaryForFranchises: { select: { id: true, isHQ: true } } },
+        }),
+        tx.warehouseBin.findUnique({ where: { id: data.newBinId } }),
+        tx.inventoryItem.findUnique({ where: { id: data.itemId } }),
+      ]);
+
+      if (!warehouse) {
+        throw Object.assign(new Error('Warehouse not found.'), { status: 404 });
+      }
       if (!bin || bin.warehouseId !== data.warehouseId) {
-        throw new Error('Invalid bin or warehouse');
+        throw Object.assign(new Error('Invalid bin or warehouse'), { status: 400 });
+      }
+      if (!item) {
+        throw Object.assign(new Error('Inventory item not found.'), { status: 404 });
+      }
+
+      const nonHqOwners = warehouse.primaryForFranchises.filter((f) => !f.isHQ);
+      let sameOwner = false;
+      if (nonHqOwners.length > 0) {
+        sameOwner = nonHqOwners.some((f) => f.id === item.franchiseId);
+      } else {
+        const hq = await FranchiseService.getHqFranchiseOrNull(tx);
+        sameOwner = item.franchiseId === null || (hq !== null && item.franchiseId === hq.id);
+      }
+      if (!sameOwner) {
+        throw Object.assign(new Error('The selected item does not belong to this warehouse.'), { status: 403 });
+      }
+
+      const batchId = data.batchId ? String(data.batchId).trim() : null;
+      if (batchId) {
+        const batch = await tx.inventoryBatch.findUnique({ where: { id: batchId } });
+        if (!batch || batch.inventoryItemId !== data.itemId) {
+          throw Object.assign(new Error('Selected batch does not belong to this item.'), { status: 400 });
+        }
+      }
+
+      const unbinnedMovements = await tx.stockMovement.findMany({
+        where: {
+          itemId: data.itemId,
+          warehouseId: data.warehouseId,
+          binId: null,
+          ...(batchId ? { batchId } : {}),
+        },
+        select: { quantity: true, baseQty: true },
+      });
+      const rawUnbinned = unbinnedMovements.reduce((sum, m) => sum + (m.baseQty ?? m.quantity), 0);
+      const available = Math.max(0, Math.round(rawUnbinned * 10000) / 10000);
+      if (quantity > available + 0.0001) {
+        throw Object.assign(new Error(`Only ${available} is not yet in a bin`), { status: 400 });
       }
 
       const basePayload = {
@@ -719,13 +784,14 @@ export class WarehouseService {
         note: `Assigned to bin ${bin.code}`,
         createdBy: data.userId,
         warehouseId: data.warehouseId,
-        batchId: data.batchId || null,
+        batchId,
       };
 
       await tx.stockMovement.create({
         data: {
           ...basePayload,
-          quantity: -data.quantity,
+          quantity: -quantity,
+          baseQty: -quantity,
           binId: null,
         },
       });
@@ -733,12 +799,13 @@ export class WarehouseService {
       await tx.stockMovement.create({
         data: {
           ...basePayload,
-          quantity: data.quantity,
+          quantity,
+          baseQty: quantity,
           binId: data.newBinId,
         },
       });
 
-      return { success: true, message: `Assigned ${data.quantity} to ${bin.code}` };
+      return { success: true, message: `Assigned ${quantity} to ${bin.code}` };
     });
   }
 }

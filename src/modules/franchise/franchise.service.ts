@@ -5,6 +5,7 @@ import {validateFranchisePhoto} from '../attachments/franchise-photo';
 import { AuthService } from '../auth/auth.service';
 import { assertStrongPassword } from '../users/user.service';
 import { encryptField } from '../../lib/field-crypto';
+import { AppError } from '../../middleware/error.middleware';
 import {
   FieldValidationError,
   maskAadhaar,
@@ -12,6 +13,37 @@ import {
   validateKycFields,
   validatePassword,
 } from './franchise.validation';
+
+/** Extracts conflicting column/index names from both classic Prisma and driver-adapter P2002 errors. */
+export function getUniqueConstraintColumns(err: any): string[] {
+  const raw: unknown[] = [];
+  const target = err?.meta?.target;
+  if (Array.isArray(target)) raw.push(...target);
+  else if (typeof target === 'string' && target) raw.push(target);
+
+  const constraint = err?.meta?.driverAdapterError?.cause?.constraint;
+  if (constraint) {
+    if (Array.isArray(constraint.fields)) raw.push(...constraint.fields);
+    if (typeof constraint.index === 'string' && constraint.index) raw.push(constraint.index);
+    if (typeof constraint === 'string' && constraint) raw.push(constraint);
+  }
+
+  return raw.map((v) => String(v).replace(/"/g, '').trim()).filter(Boolean);
+}
+
+function rethrowFranchiseUniqueError(err: any): never {
+  if (err?.code === 'P2002') {
+    const cols = getUniqueConstraintColumns(err).map((c) => c.toLowerCase());
+    if (cols.some((c) => c.includes('email'))) {
+      throw new FieldValidationError({ email: 'This email address is already registered' }, 409);
+    }
+    if (cols.some((c) => c.includes('phone') || c.includes('contactnum'))) {
+      throw new FieldValidationError({ contactNum: 'This contact number is already registered to another user' }, 409);
+    }
+    throw new AppError('A record with these details already exists.', 409);
+  }
+  throw err;
+}
 
 export class FranchiseService {
   // Enforces the "exactly one HQ" invariant getHqFranchise[OrNull] already
@@ -122,12 +154,7 @@ export class FranchiseService {
       });
     } catch (err: any) {
       // Unique-index races / clashes → clear field errors instead of a raw 500.
-      if (err?.code === 'P2002') {
-        const target = String(err?.meta?.target ?? '');
-        if (target.includes('email')) throw new FieldValidationError({ email: 'This email address is already registered' }, 409);
-        if (target.includes('phone')) throw new FieldValidationError({ contactNum: 'This contact number is already registered to another user' }, 409);
-      }
-      throw err;
+      rethrowFranchiseUniqueError(err);
     }
   }
 
@@ -266,15 +293,19 @@ export class FranchiseService {
       data.dashboardPassword = await AuthService.hashPassword(input.dashboardPassword);
     }
 
-    return prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "Franchise" WHERE id = ${id} FOR UPDATE`;
-      if (input.isHQ !== undefined) {
-        await FranchiseService.assertSingleHQ(tx, input.isHQ, id);
-      }
-      const row=await tx.franchise.update({where:{id},data});
-      await AttachmentService.saveFranchisePhoto(tx,id,photo,userId);
-      return (await this.withPhotos([this.toSafeFranchise(row)],tx))[0];
-    });
+    try {
+      return await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "Franchise" WHERE id = ${id} FOR UPDATE`;
+        if (input.isHQ !== undefined) {
+          await FranchiseService.assertSingleHQ(tx, input.isHQ, id);
+        }
+        const row=await tx.franchise.update({where:{id},data});
+        await AttachmentService.saveFranchisePhoto(tx,id,photo,userId);
+        return (await this.withPhotos([this.toSafeFranchise(row)],tx))[0];
+      });
+    } catch (err: any) {
+      rethrowFranchiseUniqueError(err);
+    }
   }
 
   static async updateStatus(id: string, status: string) {
@@ -342,6 +373,8 @@ export class FranchiseService {
     }
 
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Franchise" WHERE id = ${franchiseId} FOR UPDATE`;
+
       const franchise = await tx.franchise.findUnique({
         where: { id: franchiseId },
         include: { primaryWarehouse: true }

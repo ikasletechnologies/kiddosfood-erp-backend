@@ -1,6 +1,24 @@
 import prisma from '../../lib/prisma';
 import { Prisma } from '@prisma/client';
 
+const UNPAID = { paymentStatus: { in: ['UNPAID', 'PARTIAL'] }, status: { not: 'CANCELLED' } } satisfies Prisma.OrderWhereInput;
+const payment = { select: { id: true, paidAmount: true, status: true, isCancelled: true, flow: true, _count: { select: { allocations: true } } } } satisfies Prisma.PaymentFindManyArgs;
+const dueSelect = {
+  totalAmount: true,
+  payments: payment,
+  invoice: { select: { payments: payment, allocations: { select: { amount: true, payment: { select: { status: true, isCancelled: true } } } } } },
+} satisfies Prisma.OrderSelect;
+const posted = (p: { status: string; isCancelled: boolean }) => !p.isCancelled && (p.status === 'PAID' || p.status === 'SUCCESS');
+
+/** What is still owed on a bill: its total less receipts, return credits and shares of multi-bill receipts. */
+function dueOf(order: Prisma.OrderGetPayload<{ select: typeof dueSelect }>): number {
+  const direct = new Map([...order.payments, ...(order.invoice?.payments || [])].map(p => [p.id, p]));
+  let paid = 0;
+  for (const p of direct.values()) if (posted(p) && p.flow !== 'OUT' && !p._count.allocations) paid += p.paidAmount;
+  for (const a of order.invoice?.allocations || []) if (posted(a.payment)) paid += a.amount;
+  return Math.max(0, order.totalAmount - paid);
+}
+
 export class DashboardCollectionsService {
   static async getCollectionsStats(franchiseId?: string, startDate?: string, endDate?: string) {
     const today = startDate ? new Date(startDate) : new Date();
@@ -18,12 +36,20 @@ export class DashboardCollectionsService {
     // unbounded and grows linearly with the dealer network. Batched below:
     // one customer fetch, then match dealers to customers in memory, then
     // one order fetch and one payment fetch across every matched customer.
-    const [paymentsToday, returnsToday, pendingCollectionsAggregate, pendingFranchiseOrdersAggregate, dealers, customers] = await Promise.all([
+    const [paymentsToday, returnsToday, pendingOrders, unpaidFranchiseOrders, dealers, customers] = await Promise.all([
+      // Real receipts from customers, dealers and branches. Return credits are
+      // SUCCESS payments and move no money.
       prisma.payment.aggregate({
         where: {
-          status: 'SUCCESS',
+          status: 'PAID',
+          isCancelled: false,
+          flow: 'IN',
+          type: { not: 'INTERNAL_TRANSFER' },
           createdAt: { gte: today, lte: periodEnd },
-          order: franchiseId ? { franchiseId } : undefined
+          AND: [
+            { OR: [{ entityType: null }, { entityType: { not: 'VENDOR' } }] },
+            ...(franchiseId ? [{ OR: [{ account: { franchiseId } }, { accountId: null, order: { franchiseId } }] }] : []),
+          ],
         },
         _sum: { paidAmount: true }
       }),
@@ -34,20 +60,11 @@ export class DashboardCollectionsService {
         },
         _sum: { refundAmount: true }
       }),
-      prisma.order.aggregate({
-        where: {
-          ...orderWhere,
-          paymentStatus: { in: ['UNPAID', 'PARTIAL'] }
-        },
-        _sum: { totalAmount: true }
-      }),
-      prisma.franchiseOrder.aggregate({
-        where: {
-          ...(franchiseId ? { franchiseId } : {}),
-          paymentStatus: { in: ['UNPAID', 'PARTIAL'] },
-          status: { not: 'CANCELLED' }
-        },
-        _sum: { totalAmount: true }
+      prisma.order.findMany({ where: { ...orderWhere, ...UNPAID }, select: { ...dueSelect, sourceQuotationId: true, partyType: true } }),
+      // What branches owe HQ: no receivable of a branch.
+      franchiseId ? [] : prisma.franchiseOrder.findMany({
+        where: { paymentStatus: { in: ['UNPAID', 'PARTIAL'] }, status: { not: 'CANCELLED' } },
+        select: { id: true, orderNumber: true, totalAmount: true }
       }),
       prisma.dealer.findMany({
         where: franchiseId ? { franchiseId } : {},
@@ -75,12 +92,12 @@ export class DashboardCollectionsService {
     const [unpaidOrders, recentPayments] = matchedCustomerIds.length
       ? await Promise.all([
           prisma.order.findMany({
-            where: { customerId: { in: matchedCustomerIds }, paymentStatus: { in: ['UNPAID', 'PARTIAL'] } },
+            where: { ...orderWhere, customerId: { in: matchedCustomerIds }, ...UNPAID },
             orderBy: { createdAt: 'asc' },
-            select: { customerId: true, totalAmount: true, createdAt: true }
+            select: { ...dueSelect, customerId: true, createdAt: true }
           }),
           prisma.payment.findMany({
-            where: { status: 'SUCCESS', order: { customerId: { in: matchedCustomerIds } } },
+            where: { status: { in: ['PAID', 'SUCCESS'] }, isCancelled: false, flow: 'IN', order: { ...orderWhere, customerId: { in: matchedCustomerIds } } },
             orderBy: { createdAt: 'desc' },
             select: { createdAt: true, order: { select: { customerId: true } } }
           }),
@@ -109,7 +126,7 @@ export class DashboardCollectionsService {
       }
 
       const unpaid = unpaidByCustomer.get(customerId) || [];
-      const totalDue = unpaid.reduce((sum, order) => sum + order.totalAmount, 0);
+      const totalDue = unpaid.reduce((sum, order) => sum + dueOf(order), 0);
       const lastPaymentAt = lastPaymentByCustomer.get(customerId);
 
       let status = 'GREEN';
@@ -140,14 +157,26 @@ export class DashboardCollectionsService {
       };
     });
 
-    const franchisePendingAmount = pendingFranchiseOrdersAggregate._sum.totalAmount || 0;
+    // A billed franchise order is already in the unpaid bills above.
+    const billed = new Set((await prisma.order.findMany({
+      where: { sourceQuotationId: { in: unpaidFranchiseOrders.map(o => o.id) }, status: { not: 'CANCELLED' }, invoice: { status: { not: 'CANCELLED' } } },
+      select: { sourceQuotationId: true }
+    })).map(o => o.sourceQuotationId));
+    const notBilled = unpaidFranchiseOrders.filter(o => !billed.has(o.id));
+    const paidOnOrders = notBilled.length ? await prisma.payment.aggregate({
+      where: { linkedDocId: { in: notBilled.flatMap(o => [o.id, o.orderNumber]) }, status: 'SUCCESS', isCancelled: false },
+      _sum: { paidAmount: true }
+    }) : null;
+    const branchBillsDue = pendingOrders.filter(o => o.partyType === 'FRANCHISE').reduce((sum, o) => sum + dueOf(o), 0);
+    const notBilledDue = Math.max(0, notBilled.reduce((sum, o) => sum + o.totalAmount, 0) - (paidOnOrders?._sum.paidAmount || 0));
+    const franchisePendingAmount = notBilledDue + branchBillsDue;
     const totalDealerOutstanding = dealerOutstandingList.reduce((sum, d) => sum + d.due, 0) + franchisePendingAmount;
     const overdueDealersCount = dealerOutstandingList.filter(d => d.due > 0 && d.status !== 'GREEN').length;
 
     return {
       todayCollection: paymentsToday._sum.paidAmount || 0,
       salesReturnsToday: returnsToday._sum.refundAmount || 0,
-      pendingCollections: (pendingCollectionsAggregate._sum.totalAmount || 0) + franchisePendingAmount,
+      pendingCollections: Math.round((pendingOrders.reduce((sum, o) => sum + dueOf(o), 0) + notBilledDue) * 100) / 100,
       totalDealerOutstanding,
       overdueDealersCount,
       dealerOutstanding: dealerOutstandingList.slice(0, 10) // Limit dashboard view

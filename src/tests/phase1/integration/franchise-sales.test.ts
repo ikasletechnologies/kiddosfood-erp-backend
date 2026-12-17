@@ -7,6 +7,8 @@ import prisma from '../../../lib/prisma';
 import { InventoryService } from '../../../modules/inventory/inventory.service';
 
 requireTestDatabase();
+// Heavy logging breaks the test runner's own channel.
+console.log = () => {};
 
 let srv: { base: string; close: () => Promise<void> };
 let A: any, faA: any, cash: any;
@@ -61,6 +63,23 @@ test('an Estimate turned into a sale bills the branch, its stock and its custome
   assert.equal(sale.franchiseId, A.id);
   assert.deepEqual([await stock(p), await hqStock(p)], [16, 500]);
   assert.equal(await ledger(c), sale.totalAmount);
+});
+
+test('edits and the received amount of the Estimate conversion form reach the bill', async () => {
+  const p = await pack(); const c = await customer();
+  const est = ok(await api('POST', '/api/sales/quotations', { customerId: c.id, items: [line(p, 4)] }), 201);
+  ok(await api('PATCH', `/api/sales/quotations/${est.id}`, { partyType: 'CUSTOMER', customerId: c.id, items: [line(p, 2)] }));
+  const convert = (body: any) => api('POST', `/api/sales/quotations/${est.id}/convert-to-sale`, body);
+  assert.equal((await convert({ paymentType: 'Cash', receivedAmount: 999 })).status, 400);
+  assert.equal((await convert({ paymentType: 'Cheque', receivedAmount: 50 })).status, 400);
+  const foreign = await createAccount(null, 0);
+  assert.ok((await convert({ paymentType: 'Cash', receivedAmount: 60, sourceAccount: foreign.id })).status >= 400);
+  const before = await balanceOf(cash.id);
+  const { sale, invoice } = ok(await convert({ paymentType: 'Cash', receivedAmount: 60, sourceAccount: cash.id }), 201);
+  assert.deepEqual([sale.totalAmount, await stock(p), await balanceOf(cash.id) - before, await ledger(c)], [210, 18, 60, 150]);
+  assert.equal((await prisma.order.findUniqueOrThrow({ where: { id: sale.id } })).paymentStatus, 'PARTIAL');
+  const due = ok(await api('GET', `/api/finance/invoices/outstanding?partyType=CUSTOMER&partyId=${c.id}`));
+  assert.ok(JSON.stringify(due).includes('150') && JSON.stringify(due).includes(invoice.id), JSON.stringify(due));
 });
 
 test('a Sales Order turned into a sale charges its discount once', async () => {

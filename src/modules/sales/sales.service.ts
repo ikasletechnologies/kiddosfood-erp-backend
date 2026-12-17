@@ -242,6 +242,23 @@ async function postConvertedSale(tx: any, order: { id: string; customerId: strin
   });
 }
 
+/** Records the "Received / Advance" amount of a conversion form as a receipt on the new invoice. */
+async function receiveWithSale(tx: any, sale: { order: any; invoiceId: string; payload?: { paymentType?: string; receivedAmount?: number; sourceAccount?: string; franchiseId?: string }; createdBy: string }) {
+  const amount = Number(sale.payload?.receivedAmount || 0);
+  if (!amount) return;
+  if (!(amount > 0) || amount > sale.order.totalAmount + 0.01) throw new Error(`Received amount must be between 0 and the invoice total (${sale.order.totalAmount}).`);
+  const methods: Record<string, string> = { CASH: 'CASH', UPI: 'UPI', CARD: 'CARD', 'NET BANKING': 'BANK_TRANSFER', BANK_TRANSFER: 'BANK_TRANSFER' };
+  const method = methods[String(sale.payload?.paymentType || 'CASH').toUpperCase()];
+  if (!method) throw new Error(`Set the received amount to 0 for payment type ${sale.payload?.paymentType}, and record the receipt in Payment-In.`);
+  const { FinanceService } = require('../finance/finance.service');
+  await FinanceService.createPayment({
+    tx, amount, flow: 'IN', status: 'PAID', method, sourceAccount: sale.payload?.sourceAccount,
+    franchiseId: sale.order.franchiseId, sourceModule: 'POS', linkedDocType: 'INVOICE', linkedDocId: sale.order.invoiceNum,
+    orderId: sale.order.id, invoiceId: sale.invoiceId,
+    entityType: sale.order.partyType, entityId: sale.order.customerId || sale.order.partyId, createdBy: sale.createdBy,
+  });
+}
+
 /** Franchise an unscoped document is sold by, for a caller that did not name one: HQ. */
 async function hqFranchiseId(): Promise<string> {
   const hq = await FranchiseService.getHqFranchiseOrNull();
@@ -783,7 +800,7 @@ export class SalesService {
   static async convertQuotationToSale(
     quotationId: string,
     createdBy: string,
-    payload?: { franchiseId?: string; paymentType?: string; notes?: string }
+    payload?: { franchiseId?: string; paymentType?: string; receivedAmount?: number; sourceAccount?: string; notes?: string }
   ) {
     try {
       return await prisma.$transaction(async (tx) => {
@@ -898,6 +915,7 @@ export class SalesService {
         // Issue the finished goods now (selected lots exactly; FIFO otherwise).
         await SalesService.issueInvoiceStock(tx, order.id, franchiseId, createdBy || 'system');
         await postConvertedSale(tx, order);
+        await receiveWithSale(tx, { order, invoiceId: invoice.id, payload, createdBy });
 
         await tx.quotation.update({
           where: { id: quotationId },

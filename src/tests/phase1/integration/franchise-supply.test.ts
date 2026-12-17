@@ -7,6 +7,8 @@ import prisma from '../../../lib/prisma';
 import { InventoryService } from '../../../modules/inventory/inventory.service';
 
 requireTestDatabase();
+// Heavy logging breaks the test runner's own channel.
+console.log = () => {};
 
 let srv: { base: string; close: () => Promise<void> };
 let hq: any, A: any, sa: any, faA: any, warehouse: any, branchCash: any, hqCash: any;

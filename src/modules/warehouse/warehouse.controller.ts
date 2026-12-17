@@ -254,20 +254,23 @@ export class WarehouseController {
       const { warehouseId } = req.params;
       await assertWarehouseAccess((req as any).user, warehouseId);
       const { itemId, batchId, quantity, newBinId } = req.body;
-      const userId = (req as any).user?.id; // Assuming auth middleware sets this
+      const userId = (req as any).user?.userId || (req as any).user?.id;
+      const parsedQuantity = (quantity === null || quantity === undefined || typeof quantity === 'boolean' || (typeof quantity === 'string' && quantity.trim() === ''))
+        ? NaN
+        : Number(quantity);
 
       const result = await WarehouseService.assignBin({
         warehouseId,
         itemId,
         batchId,
-        quantity: Number(quantity),
+        quantity: parsedQuantity,
         newBinId,
         userId,
       });
 
       res.json(result);
     } catch (error: any) {
-      res.status(error.status || 400).json({ error: error.message });
+      res.status(error.status || error.statusCode || 400).json({ error: error.message });
     }
   }
 }

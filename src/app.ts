@@ -524,8 +524,11 @@ app.delete('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN']), F
 
 // Franchise Product Requests (franchise → home house)
 app.post('/api/franchise/product-requests', authenticate, authorizeRole(['FRANCHISE_ADMIN']), FranchiseController.createProductRequest);
+app.patch('/api/franchise/product-requests/:id/approve', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.approveProductRequest);
+app.patch('/api/franchise/product-requests/:id/reject', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.rejectProductRequest);
+app.patch('/api/franchise/product-requests/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.cancelProductRequest);
 app.patch('/api/franchise/product-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.updateProductRequest);
-app.delete('/api/franchise/product-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.deleteProductRequest);
+app.delete('/api/franchise/product-requests/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.cancelProductRequest);
 
 // User Governance Extensions
 app.get('/api/franchise/:id/users', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), UserController.getByFranchise);
