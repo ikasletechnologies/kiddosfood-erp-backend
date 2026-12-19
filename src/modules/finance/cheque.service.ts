@@ -39,16 +39,26 @@ export class ChequeService {
    * everywhere else in the app.
    */
   static async updateStatus(id: string, status: ChequeStatus, accountId?: string) {
-    const cheque = await prisma.cheque.findUnique({ where: { id } });
+   return prisma.$transaction(async (tx) => {
+    // One change at a time per cheque: two clicks must not post the money twice.
+    await tx.$queryRaw`SELECT id FROM "Cheque" WHERE id = ${id} FOR UPDATE`;
+    const cheque = await tx.cheque.findUnique({ where: { id } });
     if (!cheque) throw new Error('Cheque not found');
+    if (status === cheque.status) return cheque;
 
-    if (status === 'CLEARED' && cheque.status !== 'CLEARED') {
+    if (cheque.status === 'CLEARED') {
+      const posted = await tx.payment.count({ where: { linkedDocId: cheque.id, sourceModule: 'MANUAL', isCancelled: false } });
+      if (posted > 0) throw new Error('This cheque is cleared and its money is posted. Cancel its payment in Payments first, then change the cheque.');
+    }
+
+    if (status === 'CLEARED') {
       const clearingAccountId = accountId || cheque.accountId || undefined;
       if (!clearingAccountId) {
         throw new Error('An account is required to clear a cheque.');
       }
 
       await FinanceService.createPayment({
+        tx,
         amount: cheque.amount,
         flow: cheque.type === 'RECEIVABLE' ? 'IN' : 'OUT',
         status: 'PAID',
@@ -67,16 +77,17 @@ export class ChequeService {
         createdBy: 'SYSTEM_CHEQUE'
       });
 
-      return prisma.cheque.update({
+      return tx.cheque.update({
         where: { id },
         data: { status, accountId: clearingAccountId },
       });
     }
 
-    return prisma.cheque.update({
+    return tx.cheque.update({
       where: { id },
       data: { status },
     });
+   }, { timeout: 20000 });
   }
 
   static async getStats(franchiseId?: string) {

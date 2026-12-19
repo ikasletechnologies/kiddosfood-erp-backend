@@ -1,4 +1,5 @@
 import prisma from '../../lib/prisma';
+import { AttemptLimiter } from '../../middleware/attempt-limit.middleware';
 import { AuthService } from '../auth/auth.service';
 import { AppError } from '../../middleware/error.middleware';
 import { AuditService } from '../audit/audit.service';
@@ -6,6 +7,7 @@ import { UserRole } from '@prisma/client';
 import { writeAuditLog } from '../../lib/audit-log';
 
 export const MIN_PASSWORD_LENGTH = 8;
+const ownPasswordAttempts = new AttemptLimiter(10, 15 * 60 * 1000);
 
 export function assertStrongPassword(password: unknown) {
   if (typeof password !== 'string' || password.length < MIN_PASSWORD_LENGTH) {
@@ -113,13 +115,25 @@ export class UserService {
     }
   }
 
-  static async updatePassword(userId: string, newPassword: string) {
+  /** Own password change: needs the current password and ends every other session. */
+  static async changeOwnPassword(userId: string, currentPassword: unknown, newPassword: string, keepRefreshToken?: unknown) {
     assertStrongPassword(newPassword);
+    const user = await prisma.user.findUnique({ where: { id: userId }, select: { passwordHash: true, role: true, franchiseId: true } });
+    if (!user) throw new AppError('User not found', 404);
+    ownPasswordAttempts.check(userId);
+    if (typeof currentPassword !== 'string' || !(await AuthService.comparePassword(currentPassword, user.passwordHash))) {
+      ownPasswordAttempts.fail(userId);
+      throw new AppError('Current password is not correct.', 400);
+    }
+    ownPasswordAttempts.clear(userId);
     const passwordHash = await AuthService.hashPassword(newPassword);
-    return prisma.user.update({
-      where: { id: userId },
-      data: { passwordHash },
-      select: { id: true }
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { passwordHash } });
+      await tx.refreshToken.updateMany({
+        where: { userId, isRevoked: false, ...(typeof keepRefreshToken === 'string' && keepRefreshToken ? { token: { not: keepRefreshToken } } : {}) },
+        data: { isRevoked: true },
+      });
+      await writeAuditLog(tx, { module: 'USER', action: 'PASSWORD_CHANGED', recordId: userId, actor: { userId, role: user.role, franchiseId: user.franchiseId } });
     });
   }
 

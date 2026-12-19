@@ -92,7 +92,7 @@ export class UserController {
 
   static async changeOwnPassword(req: Request, res: Response) {
     try {
-      const { password } = req.body;
+      const { password, currentPassword, refreshToken } = req.body;
       const user = (req as any).user;
       
       if (!password) {
@@ -103,10 +103,10 @@ export class UserController {
         return res.status(401).json({ error: 'Unauthorized' });
       }
 
-      await UserService.updatePassword(user.userId, password);
+      await UserService.changeOwnPassword(user.userId, currentPassword, password, refreshToken);
       res.json({ message: 'Password updated successfully' });
     } catch (error) {
-      res.status(400).json({ error: (error as Error).message });
+      res.status((error as any).statusCode || 400).json({ error: (error as Error).message });
     }
   }
 

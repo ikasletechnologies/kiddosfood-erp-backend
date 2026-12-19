@@ -11,6 +11,7 @@ export class LogisticsController {
     try {
       const result = await LogisticsService.createRequest({
         ...req.body,
+        franchiseId: await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body?.franchiseId),
         userId: (req as any).user?.userId
       });
       res.status(201).json(result);
@@ -29,7 +30,7 @@ export class LogisticsController {
       );
       res.json(result);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 

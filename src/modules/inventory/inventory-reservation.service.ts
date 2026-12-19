@@ -169,6 +169,7 @@ export class InventoryReservationService {
     tx: any,
     franchiseOrderId: string
   ) {
+    await tx.$queryRaw`SELECT id FROM "InventoryReservation" WHERE "franchiseOrderId" = ${franchiseOrderId} FOR UPDATE`;
     const reservation = await tx.inventoryReservation.findUnique({
       where: { franchiseOrderId },
       include: { allocations: { include: { inventoryBatch: true } } }
@@ -199,14 +200,17 @@ export class InventoryReservationService {
         }
       }
 
-      // Deduct physical stock from the batch
-      // (This must NOT fail since it was already locked during reserveStock)
-      await tx.inventoryBatch.update({
-        where: { id: alloc.inventoryBatchId },
+      // Deduct physical stock from the batch. Another sale may have used the
+      // lot since it was reserved: refuse instead of taking the lot below zero.
+      const taken = await tx.inventoryBatch.updateMany({
+        where: { id: alloc.inventoryBatchId, currentQty: { gte: activeQty - 0.0001 } },
         data: {
           currentQty: { decrement: activeQty }
         }
       });
+      if (taken.count !== 1) {
+        throw new Error(`Cannot dispatch order: lot ${alloc.inventoryBatch.batchNumber} no longer has the ${activeQty} reserved for it.`);
+      }
 
       // Mark allocation as consumed
       await tx.inventoryReservationAllocation.update({

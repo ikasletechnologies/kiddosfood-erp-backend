@@ -268,7 +268,7 @@ export class ProductionService {
           }
         } else {
           const inv = await tx.inventoryItem.findFirst({
-            where: { id: item.inventoryItemId, franchiseId },
+            where: { id: item.inventoryItemId, franchiseId: await FranchiseService.toInventoryScopeId(tx, franchiseId) },
           });
           if (!inv || inv.currentStock < amountNeededInCanonical) {
             throw new Error(`Insufficient stock for "${inv?.name ?? 'ingredient'}"`);
@@ -803,6 +803,7 @@ export class ProductionService {
     userId?: string;
   }) {
     return prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "ProductBatch" WHERE id = ${data.batchId} FOR UPDATE`;
       const batch = await tx.productBatch.findUnique({
         where: { id: data.batchId },
         include: { product: true, production: { include: { recipe: true } } },
@@ -2103,7 +2104,7 @@ export class ProductionService {
       if (!warehouseId) throw new Error('Cannot waste balance: No warehouse assigned to this batch');
 
       // 1. Record stock out for the bulk item (like WasteService does)
-      await InventoryService.recordMovement(tx, {
+      const { fifo } = await InventoryService.recordMovement(tx, {
         itemId: bulkItem.id,
         type: 'WASTE_OUT',
         quantity: -balanceQty,
@@ -2122,7 +2123,7 @@ export class ProductionService {
           note: data.note || `Batch balance wasted`,
           franchiseId: invFranchiseId,
           warehouseId,
-          costAtTime: bulkItem.unitCost || 0,
+          costAtTime: fifo?.unitCost || bulkItem.costPrice || 0,
         }
       });
 

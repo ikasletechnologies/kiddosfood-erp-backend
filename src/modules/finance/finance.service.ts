@@ -184,6 +184,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { creditNotesOf, debitNotesWhere, gstBooks, GstBooks, gstPartiesFor, inwardFromHq, sumNotes } from './gst-registration';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
+import { nextFreeNumber } from '../../utils/free-number.util';
 import { lockVendor, postVendorLedger, readBillOutstanding, syncVendorSettlement } from '../procurement/vendor-settlement';
 import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
 import { documentIdForSubmission } from '../../utils/submission-key.util';
@@ -950,7 +951,8 @@ export class FinanceService {
       const count = await tx.expense.count({
         where: { date: { gte: new Date(year, 0, 1) } }
       });
-      const expenseNumber = `EXP-${year}-${(count + 1).toString().padStart(4, "0")}`;
+      const expenseNumber = await nextFreeNumber(tx, 'expense-number', count + 1, n => `EXP-${year}-${String(n).padStart(4, '0')}`,
+        value => tx.expense.findFirst({ where: { expenseNumber: value }, select: { id: true } }));
 
       const amount = data.amount;
       const initialPaidAmount = data.isPaidImmediately ? amount : 0;

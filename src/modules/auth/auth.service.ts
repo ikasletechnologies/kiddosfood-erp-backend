@@ -141,7 +141,9 @@ export class AuthService {
     };
   }
 
-  static async logout(refreshToken: string) {
+  static async logout(refreshToken: unknown) {
+    // Without a token the filter would be empty and end every user's session.
+    if (typeof refreshToken !== 'string' || !refreshToken) return;
     await prisma.refreshToken.deleteMany({
       where: { token: refreshToken }
     });

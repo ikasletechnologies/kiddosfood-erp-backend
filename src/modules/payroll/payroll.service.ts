@@ -63,9 +63,10 @@ export class PayrollService {
 
   // ─── Payroll Processing ──────────────────────────────────────────────────────
 
-  static async getPayrolls() {
+  static async getPayrolls(franchiseId?: string) {
+    const payslips = franchiseId ? { where: { employee: { user: { franchiseId } } } } : true;
     return prisma.payroll.findMany({
-      include: { _count: { select: { payslips: true } } },
+      include: { _count: { select: { payslips } } },
       orderBy: [{ year: 'desc' }, { month: 'desc' }]
     });
   }
@@ -75,13 +76,16 @@ export class PayrollService {
   }
 
   static async processPayroll(payrollId: string) {
-    const payroll = await prisma.payroll.findUnique({ where: { id: payrollId } });
+   return prisma.$transaction(async (tx) => {
+    const payroll = await tx.payroll.findUnique({ where: { id: payrollId } });
     if (!payroll) throw new Error('Payroll not found');
+    // One run at a time per month, so an employee gets one payslip for it.
+    await tx.$queryRaw`SELECT 1 AS locked FROM (SELECT pg_advisory_xact_lock(hashtext(${`payroll:${payroll.year}-${payroll.month}`}))) l`;
 
     const monthStart = new Date(payroll.year, payroll.month - 1, 1);
     const monthEnd = new Date(payroll.year, payroll.month, 0);
 
-    const employees = await prisma.employee.findMany({
+    const employees = await tx.employee.findMany({
       include: {
         salaryStructure: { include: { items: { include: { component: true } } } },
         leaves: {
@@ -152,12 +156,12 @@ export class PayrollService {
       const totalDeductions = deductionAmount + structureDeductions;
       const netSalary = Math.round(dailySalary * payableDays) + structureEarnings - structureDeductions;
 
-      const existing = await prisma.payslip.findFirst({
+      const existing = await tx.payslip.findFirst({
         where: { employeeId: emp.id, month: payroll.month, year: payroll.year }
       });
 
       if (!existing) {
-        const payslip = await prisma.payslip.create({
+        const payslip = await tx.payslip.create({
           data: {
             payrollId,
             employeeId: emp.id,
@@ -174,9 +178,10 @@ export class PayrollService {
       }
     }
 
-    await prisma.payroll.update({ where: { id: payrollId }, data: { status: 'PROCESSED', processedAt: new Date() } });
+    await tx.payroll.update({ where: { id: payrollId }, data: { status: 'PROCESSED', processedAt: new Date() } });
 
     return { payrollId, payslipsGenerated: payslips.length };
+   }, { timeout: 60000 });
   }
 
   // ─── Payslips ────────────────────────────────────────────────────────────────

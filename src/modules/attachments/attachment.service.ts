@@ -2,6 +2,7 @@ import prisma from '../../lib/prisma';
 import {DOCUMENT_ENTITY} from '../franchise/franchise-document.validation';
 import {FRANCHISE_PHOTO_ENTITY, ValidatedPhoto} from './franchise-photo';
 import { AppError } from '../../middleware/error.middleware';
+import { assertOwns } from '../../middleware/branch-scope.middleware';
 import { TokenPayload } from '../../lib/jwt.util';
 
 // File attachments for documents (first user: Sales Order Image/Document).
@@ -10,6 +11,19 @@ import { TokenPayload } from '../../lib/jwt.util';
 
 export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024; // 5 MB per file
 const MAX_PER_ENTITY = 10;
+
+/** PDFs and images open inside the browser, so their first bytes must really be that type. */
+function contentMatches(mimeType: string, data: Buffer): boolean {
+  const starts = (...bytes: number[]) => bytes.every((b, i) => data[i] === b);
+  switch (mimeType) {
+    case 'application/pdf': return data.subarray(0, 1024).includes('%PDF-');
+    case 'image/jpeg': return starts(0xff, 0xd8, 0xff);
+    case 'image/png': return starts(0x89, 0x50, 0x4e, 0x47);
+    case 'image/gif': return data.subarray(0, 4).toString('latin1') === 'GIF8';
+    case 'image/webp': return data.subarray(0, 4).toString('latin1') === 'RIFF' && data.subarray(8, 12).toString('latin1') === 'WEBP';
+    default: return true;
+  }
+}
 
 const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif'];
 const DOCUMENT_TYPES = [
@@ -73,6 +87,8 @@ export class AttachmentService {
     this.assertEntityType(entityType);
     if (!entityId) throw new AppError('entityId is required', 400);
     if (!(await ENTITY_LOOKUP[entityType](entityId))) throw new AppError('The document to attach to was not found', 404);
+    if (entityType === 'SALES_ORDER') await assertOwns(user, 'salesOrder', entityId);
+    else if (user.role !== 'SUPER_ADMIN') throw new AppError('Forbidden: only HQ can attach files to this record.', 403);
 
     const kind = body.kind === 'IMAGE' ? 'IMAGE' : 'DOCUMENT';
     const mimeType = String(body.mimeType || '').toLowerCase();
@@ -88,6 +104,7 @@ export class AttachmentService {
     if (!b64) throw new AppError('File content is empty', 422);
     const data = Buffer.from(b64, 'base64');
     if (data.length === 0) throw new AppError('File content is empty', 422);
+    if (!contentMatches(mimeType, data)) throw new AppError('The file content does not match its type', 422);
     if (data.length > MAX_ATTACHMENT_BYTES) throw new AppError('File is larger than 5 MB', 413);
 
     const count = await prisma.attachment.count({ where: { entityType, entityId } });

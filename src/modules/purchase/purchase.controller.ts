@@ -43,7 +43,7 @@ export class PurchaseController {
       const quote = await PurchaseService.addVendorQuotation(req.params.id, req.body);
       res.status(201).json(quote);
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
+      res.status((error as any).statusCode || 500).json({ error: (error as Error).message });
     }
   }
 

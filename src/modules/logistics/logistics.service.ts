@@ -4,6 +4,7 @@ import { TokenPayload } from '../../lib/jwt.util';
 import { IsolationUtil } from '../../utils/isolation.util';
 import { FranchiseService } from '../franchise/franchise.service';
 import { TransferValidationError } from '../../utils/errors';
+import { AppError } from '../../middleware/error.middleware';
 
 export class LogisticsService {
   /**
@@ -31,6 +32,11 @@ export class LogisticsService {
 
   static async approveRequest(id: string, approvedItems: { itemId: string, approvedQty: number }[], userId: string) {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "StockRequest" WHERE id = ${id} FOR UPDATE`;
+      const current = await tx.stockRequest.findUnique({ where: { id }, select: { status: true } });
+      if (!current) throw new AppError('Stock request not found.', 404);
+      if (current.status !== 'PENDING') throw new AppError(`This stock request is already ${current.status.toLowerCase()}.`, 409);
+
       // 1. Update request status
       const request = await tx.stockRequest.update({
         where: { id },
@@ -191,6 +197,7 @@ export class LogisticsService {
   static async dispatchTransfer(id: string, requestingUser: TokenPayload) {
     const userId = requestingUser.userId;
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "StockTransfer" WHERE id = ${id} FOR UPDATE`;
       const transfer = await tx.stockTransfer.findUnique({
         where: { id },
         include: { items: { include: { inventoryItem: true } } }
@@ -269,6 +276,7 @@ export class LogisticsService {
   static async completeTransfer(id: string, requestingUser: TokenPayload) {
     const userId = requestingUser.userId;
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "StockTransfer" WHERE id = ${id} FOR UPDATE`;
       const transfer = await tx.stockTransfer.findUnique({
         where: { id },
         include: { items: { include: { inventoryItem: true } } }
@@ -281,6 +289,8 @@ export class LogisticsService {
       if (transfer.status !== 'SHIPPED') {
         throw new Error(`Only SHIPPED (in-transit) transfers can be received (current status: ${transfer.status}).`);
       }
+      // HQ stock is kept without a franchise id, so goods sent to HQ must land there too.
+      const scopeId = await FranchiseService.toInventoryScopeId(tx, transfer.toBranchId);
 
       for (const item of transfer.items) {
         // Find existing item in destination branch (by SKU, falling back to
@@ -289,13 +299,13 @@ export class LogisticsService {
         let destInv = item.inventoryItem.sku
           ? await tx.inventoryItem.findFirst({
               where: {
-                franchiseId: transfer.toBranchId,
+                franchiseId: scopeId,
                 sku: item.inventoryItem.sku,
               },
             })
           : await tx.inventoryItem.findFirst({
               where: {
-                franchiseId: transfer.toBranchId,
+                franchiseId: scopeId,
                 name: { equals: item.inventoryItem.name, mode: 'insensitive' },
               },
             });
@@ -314,7 +324,7 @@ export class LogisticsService {
               category: item.inventoryItem.category,
               unit: item.inventoryItem.unit,
               currentStock: 0,
-              franchiseId: transfer.toBranchId
+              franchiseId: scopeId
             }
           });
         }
@@ -369,7 +379,7 @@ export class LogisticsService {
   static async getInTransit(franchiseId?: string) {
     const transfers = await prisma.stockTransfer.findMany({
       where: {
-        status: { notIn: ['COMPLETED', 'CANCELLED'] },
+        status: 'SHIPPED',
         ...(franchiseId ? { OR: [{ fromBranchId: franchiseId }, { toBranchId: franchiseId }] } : {})
       },
       include: { fromBranch: true, toBranch: true, items: { include: { inventoryItem: true } } },

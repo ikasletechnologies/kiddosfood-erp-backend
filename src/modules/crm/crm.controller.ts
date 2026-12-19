@@ -1,6 +1,15 @@
 import { Request, Response } from 'express';
 import { CRMService } from './crm.service';
 import { LeadStatus } from '@prisma/client';
+import prisma from '../../lib/prisma';
+import { AppError } from '../../middleware/error.middleware';
+
+/** A branch may give a lead only to its own people. */
+async function assertAssignee(user: any, assigneeId: unknown) {
+  if (user?.role === 'SUPER_ADMIN' || typeof assigneeId !== 'string' || !assigneeId) return;
+  const assignee = await prisma.user.findUnique({ where: { id: assigneeId }, select: { franchiseId: true } });
+  if (!assignee || assignee.franchiseId !== user.franchiseId) throw new AppError('A lead can be assigned only to a user of your own branch.', 403);
+}
 
 export class CRMController {
   // ─── Pipelines ──────────────────────────────────────────────────────────────
@@ -69,19 +78,22 @@ export class CRMController {
   static async createLead(req: Request, res: Response) {
     try {
       const creatorId = (req as any).user?.userId;
+      await assertAssignee((req as any).user, req.body?.assigneeId);
       const lead = await CRMService.createLead({ ...req.body, creatorId });
       res.status(201).json(lead);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 
   static async updateLead(req: Request, res: Response) {
     try {
-      const lead = await CRMService.updateLead(req.params.id, req.body);
+      const { id: _id, creatorId: _creatorId, ...changes } = req.body || {};
+      await assertAssignee((req as any).user, changes.assigneeId);
+      const lead = await CRMService.updateLead(req.params.id, changes);
       res.json(lead);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 

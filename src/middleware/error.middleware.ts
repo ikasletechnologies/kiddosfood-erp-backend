@@ -9,7 +9,9 @@ export class AppError extends Error {
 
 export const errorHandler = (err: any, req: Request, res: Response, _next: NextFunction) => {
   const statusCode = err.statusCode || 500;
-  const message = err.message || 'Internal Server Error';
+  // Database errors carry SQL and file paths; they go to the log, not to the browser.
+  const isDatabaseError = typeof err.name === 'string' && err.name.startsWith('Prisma');
+  const message = isDatabaseError ? 'Something went wrong. Please try again.' : err.message || 'Internal Server Error';
 
   // Only log stack trace for 500 errors or real bugs
   if (statusCode >= 500) {

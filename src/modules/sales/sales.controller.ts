@@ -4,6 +4,7 @@ import { SalesService, SalesWorkflowError } from './sales.service';
 import { AppError } from '../../middleware/error.middleware';
 import { HQ_OWNER, isSuperAdmin, ownerKeyOf } from '../../utils/ownership.util';
 import { documentScope } from '../../middleware/branch-scope.middleware';
+import { actorFromUser } from '../../lib/audit-log';
 
 /** The franchise a login sells as: always its own for a branch; HQ chooses (default: HQ). */
 const sellerOf = (req: Request): string | undefined => {
@@ -69,10 +70,10 @@ export class SalesController {
 
   static async deleteQuotation(req: Request, res: Response) {
     try {
-      await SalesService.deleteQuotation(req.params.id);
+      await SalesService.deleteQuotation(req.params.id, actorFromUser((req as any).user));
       res.json({ message: 'Quotation deleted successfully' });
     } catch (error) {
-      res.status(500).json({ error: (error as Error).message });
+      res.status((error as any).statusCode || 500).json({ error: (error as Error).message });
     }
   }
 
@@ -615,7 +616,10 @@ export class SalesController {
 
   static async getAnalytics(req: Request, res: Response) {
     try {
+      const user = (req as any).user;
       const analytics = await SalesService.getSalesAnalytics({
+        scope: await documentScope(user),
+        branchId: user?.role === 'SUPER_ADMIN' ? undefined : user?.franchiseId || '__UNASSIGNED__',
         dateFrom: req.query.dateFrom as string,
         dateTo: req.query.dateTo as string
       });

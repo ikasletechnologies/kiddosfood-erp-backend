@@ -755,6 +755,7 @@ export class RecallService {
       return this.collectReturnForLot(productBatchId, { inventoryBatchId: opts.inventoryBatchId, quantity: returnedQty, warehouseId: opts.warehouseId, note: opts.note }, userId);
     }
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "BatchRecall" WHERE "productBatchId" = ${productBatchId} FOR UPDATE`;
       const recall = await tx.batchRecall.findUnique({ where: { productBatchId } });
       if (!recall || recall.status !== 'IN_PROGRESS') throw new Error('No active recall in progress for this batch.');
       if (recall.step === 'INITIATED') throw new Error('Locate distribution and block sales before collecting returns.');

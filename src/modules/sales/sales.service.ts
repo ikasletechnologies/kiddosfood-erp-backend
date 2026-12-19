@@ -3,12 +3,15 @@ import { resolveSkuPriceMaster } from '../../utils/sku-pricing';
 import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { InventoryService } from '../inventory/inventory.service';
+import { nextFreeNumber } from '../../utils/free-number.util';
 import { FranchiseService } from '../franchise/franchise.service';
 import { businessDayRangeFilter, resolveDatePreset } from '../../utils/business-date.util';
 import { SalesProfitabilityService } from './sales-profitability.service';
 import { assertBillablePrice } from '../../utils/selling-price.util';
 import { LotPricingService, scopeWhere } from './lot-pricing.service';
 import { RETURNED_ON_CHALLAN, baseUnitFactor, challanIssueRefs, challanReturnedQty, dispatchedQty, invoiceIssueRefs, salesReturnedQty, StockRef } from './stock-issue.util';
+import { writeAuditLog, AuditActor } from '../../lib/audit-log';
+import { AppError } from '../../middleware/error.middleware';
 
 // Atomic, collision-safe document numbering. A raw `.count()`-based scheme
 // (the old approach here) lets two concurrent requests read the same N
@@ -30,9 +33,9 @@ async function nextDocumentNumber(tx: any, key: string, prefix: string, pad = 5)
   return `${prefix}-${year}-${String(seq.value).padStart(pad, '0')}`;
 }
 
-async function generateReturnNumber() {
-  const count = await prisma.returnOrder.count();
-  return `SR${(count + 1).toString().padStart(10, '0')}`;
+async function generateReturnNumber(tx: any) {
+  return nextFreeNumber(tx, 'sales-return-number', (await tx.returnOrder.count()) + 1, n => `SR${String(n).padStart(10, '0')}`,
+    returnNumber => tx.returnOrder.findFirst({ where: { returnNumber }, select: { id: true } }));
 }
 
 // A quotation/order always stores customerId + a denormalized customerName
@@ -680,8 +683,25 @@ export class SalesService {
     });
   }
 
-  static async deleteQuotation(id: string) {
+  static async deleteQuotation(id: string, actor?: AuditActor) {
     return prisma.$transaction(async (tx) => {
+      const locked: any[] = await tx.$queryRaw`SELECT id FROM "Quotation" WHERE id = ${id} FOR UPDATE`;
+      if (!locked.length) throw new AppError('Quotation not found', 404);
+      const quotation = await tx.quotation.findUniqueOrThrow({ where: { id } });
+      const [salesOrders, sales] = await Promise.all([
+        tx.salesOrder.count({ where: { quotationId: id } }),
+        tx.order.count({ where: { sourceQuotationId: id } }),
+      ]);
+      if (quotation.status !== 'DRAFT' || quotation.convertedOrderId || quotation.convertedInvoiceId || salesOrders || sales) {
+        throw new AppError('Only a DRAFT quotation that has never been converted may be deleted.', 409);
+      }
+      await writeAuditLog(tx, {
+        module: 'SALES_QUOTATION',
+        action: 'DELETED',
+        recordId: id,
+        oldValue: { quotationNumber: quotation.quotationNumber, status: quotation.status, totalAmount: quotation.totalAmount },
+        actor
+      });
       await tx.quotationItem.deleteMany({ where: { quotationId: id } });
       return tx.quotation.delete({ where: { id } });
     });
@@ -1033,11 +1053,16 @@ export class SalesService {
   ) {
     try {
       return await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM "SalesOrder" WHERE id = ${salesOrderId} FOR UPDATE`;
         const salesOrder = await tx.salesOrder.findUnique({
           where: { id: salesOrderId },
           include: { items: true }
         });
         if (!salesOrder) throw new Error('Sales Order not found.');
+        const billedProforma = salesOrder.proformaInvoiceId
+          ? await tx.proformaInvoice.findUnique({ where: { id: salesOrder.proformaInvoiceId }, select: { convertedInvoiceId: true } })
+          : null;
+        if (billedProforma?.convertedInvoiceId) throw new Error('This Sales Order is already billed through its Proforma Invoice.');
         if (salesOrder.status === 'DELIVERED' || (salesOrder.status as string) === 'CLOSED' || (salesOrder.status as string) === 'CONVERTED') {
           throw new Error('This Sales Order has already been converted.');
         }
@@ -2937,7 +2962,7 @@ export class SalesService {
         } as any;
       }
 
-      const returnNumber = await generateReturnNumber();
+      const returnNumber = await generateReturnNumber(tx);
       const initialStatus = data.status || 'PENDING';
 
       const returnOrder = await tx.returnOrder.create({
@@ -3682,7 +3707,7 @@ export class SalesService {
 
   // ─── Analytics ───────────────────────────────────────────────────────────────
 
-  static async getSalesAnalytics(filters: { dateFrom?: string; dateTo?: string }) {
+  static async getSalesAnalytics(filters: { dateFrom?: string; dateTo?: string; scope?: Record<string, unknown>; branchId?: string }) {
     const where: any = {};
     if (filters.dateFrom || filters.dateTo) {
       where.createdAt = {
@@ -3692,9 +3717,10 @@ export class SalesService {
     }
 
     const [orders, quotations, returns] = await Promise.all([
-      prisma.salesOrder.findMany({ where, include: { items: true } }),
-      prisma.quotation.findMany({ where }),
-      prisma.returnOrder.findMany({ where })
+      prisma.salesOrder.findMany({ where: { ...where, ...filters.scope }, include: { items: true } }),
+      prisma.quotation.findMany({ where: { ...where, ...filters.scope } }),
+      // The same returns the branch sees in its Sales Returns list.
+      prisma.returnOrder.findMany({ where: { ...where, ...(filters.branchId ? { posOrder: { franchiseId: filters.branchId, NOT: { partyType: 'FRANCHISE' } } } : {}) } })
     ]);
 
     const totalRevenue = orders.reduce((s, o) => s + o.totalAmount, 0);
@@ -4079,6 +4105,8 @@ export class SalesService {
     }
 
     return prisma.$transaction(async (tx) => {
+      // One change at a time per challan, so its stock moves only once.
+      await tx.$queryRaw`SELECT id FROM "DeliveryChallan" WHERE id = ${id} FOR UPDATE`;
       const currentChallan = await tx.deliveryChallan.findUnique({ where: { id }, include: { items: true } });
       if (!currentChallan) throw new Error('Delivery challan not found');
 
@@ -4203,6 +4231,7 @@ export class SalesService {
   // as-is) rather than a second stock receipt.
   static async markChallanDelivered(id: string, data: { receivedBy?: string; deliveredAt?: string; podReference?: string }, userId: string = 'system') {
     return prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "DeliveryChallan" WHERE id = ${id} FOR UPDATE`;
       const currentChallan = await tx.deliveryChallan.findUnique({ where: { id }, include: { items: true } });
       if (!currentChallan) throw new Error('Delivery challan not found');
       const currentStatus = currentChallan.status === 'OPEN' ? 'IN_TRANSIT' : currentChallan.status;

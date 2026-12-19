@@ -30,6 +30,7 @@ const OWNERS: Record<string, (id: string) => Promise<Owner>> = {
   payslip: async id => employeeOwner((await prisma.payslip.findUnique({ where: { id }, select: { employee: { select: withOwner } } }))?.employee),
   customer: id => prisma.customer.findUnique({ where: { id }, select: { franchiseId: true } }),
   dealer: id => prisma.dealer.findUnique({ where: { id }, select: { franchiseId: true } }),
+  businessPartner: id => prisma.businessPartner.findUnique({ where: { id }, select: { franchiseId: true } }),
   cheque: id => prisma.cheque.findUnique({ where: { id }, select: { franchiseId: true } }),
   waste: id => prisma.wasteEntry.findUnique({ where: { id }, select: { franchiseId: true } }),
   expense: id => prisma.expense.findUnique({ where: { id }, select: { franchiseId: true } }),

@@ -63,13 +63,23 @@ import FranchiseDocumentRoutes from './modules/franchise/franchise-document.rout
 import {documentJsonLimit} from './modules/franchise/franchise-document.validation';
 import bcrypt from 'bcryptjs';
 import prisma from './lib/prisma';
+import { limitFailures } from './middleware/attempt-limit.middleware';
 import { fromBody, ownFranchiseOnly, ownParty, ownPurchaseRefs, owns, reportBranch } from './middleware/branch-scope.middleware';
 
 console.log('📦 BACKEND APP INITIALIZING...');
 
 const app: Express = express();
 
-app.use(cors());
+// CORS_ORIGIN: comma-separated web addresses allowed to call this API. Empty allows all, as before.
+const allowedOrigins = (process.env.CORS_ORIGIN || '').split(',').map(o => o.trim()).filter(Boolean);
+app.use(cors(allowedOrigins.length ? { origin: allowedOrigins } : undefined));
+app.disable('x-powered-by');
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
 // Attachment uploads carry the file base64-encoded (≤5 MB file ≈ 6.7 MB of
 // JSON), above the 100 kb default. Parsed here first with a larger limit;
 // the global parser below then sees an already-parsed body and skips it.
@@ -115,7 +125,7 @@ app.delete('/api/warehouses/:id', authenticate, authorizeRole(['SUPER_ADMIN']), 
 // by an authenticated SUPER_ADMIN (same as POST /api/users); the role in the
 // body is honoured only for that caller.
 app.post('/api/auth/register', authenticate, authorizeRole(['SUPER_ADMIN']), validate(registerSchema), AuthController.register);
-app.post('/api/auth/login', validate(loginSchema), AuthController.login);
+app.post('/api/auth/login', validate(loginSchema), limitFailures('login', req => String(req.body.identifier).trim().toLowerCase()), AuthController.login);
 app.post('/api/auth/refresh', AuthController.refresh);
 app.post('/api/auth/logout', AuthController.logout);
 app.get('/api/me', authenticate, UserController.getMe);
@@ -665,7 +675,7 @@ app.post('/api/payroll/structures', authenticate, authorizeRole(['SUPER_ADMIN'])
 app.get('/api/payroll/structures/:id', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getStructure);
 app.patch('/api/payroll/structures/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.updateStructure);
 
-app.get('/api/payroll/runs', authenticate, authorizeRole(['FRANCHISE_ADMIN']), PayrollController.getPayrolls);
+app.get('/api/payroll/runs', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownFranchiseOnly, PayrollController.getPayrolls);
 app.post('/api/payroll/runs', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.createPayroll);
 app.post('/api/payroll/runs/:id/process', authenticate, authorizeRole(['SUPER_ADMIN']), PayrollController.processPayroll);
 
@@ -680,6 +690,7 @@ app.post('/api/sales/quotations', authenticate, authorizeRole(['SUPER_ADMIN', 'F
 app.get('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.getQuotation);
 app.patch('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), ownParty, SalesController.updateQuotation);
 app.put('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), ownParty, SalesController.updateQuotation);
+app.delete('/api/sales/quotations/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.deleteQuotation);
 app.post('/api/sales/quotations/:id/convert', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotation);
 app.post('/api/sales/quotations/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotationToSale);
 app.post('/api/sales/quotations/:id/convert-to-sales-order', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('quotation'), SalesController.convertQuotationToSalesOrder);
@@ -773,6 +784,7 @@ app.get('/api/purchase/rfqs', authenticate, authorizeRole(['SUPER_ADMIN']), Purc
 app.post('/api/purchase/rfqs', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.createRFQ);
 app.get('/api/purchase/rfqs/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.getRFQ);
 app.patch('/api/purchase/rfqs/:id', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.updateRFQ);
+app.post('/api/purchase/rfqs/:id/quotations', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.addVendorQuotation);
 app.post('/api/purchase/rfqs/:id/convert-to-po', authenticate, authorizeRole(['SUPER_ADMIN']), PurchaseController.convertQuotationToPO);
 
 // Purchase returns follow the vendor's branch, like every other purchase record.

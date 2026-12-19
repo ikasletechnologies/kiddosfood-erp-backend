@@ -27,7 +27,7 @@ export class DeliveryController {
       const delivery = await DeliveryService.verifyOTP(id, otp);
       res.json(delivery);
     } catch (error: any) {
-      res.status(400).json({ error: error.message });
+      res.status(error.statusCode || 400).json({ error: error.message });
     }
   }
 }

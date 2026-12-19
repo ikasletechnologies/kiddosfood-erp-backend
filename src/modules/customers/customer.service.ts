@@ -124,7 +124,9 @@ export class CustomerService {
     if (billingAddress && !customerData.address) {
       customerData.address = billingAddress;
     }
-    const customer = await prisma.customer.create({
+   // Customer and opening balance are saved together, or not at all.
+   return prisma.$transaction(async (tx) => {
+    const customer = await tx.customer.create({
       data: {
         ...customerData,
         asOfDate: customerData.asOfDate ? new Date(customerData.asOfDate) : undefined,
@@ -144,24 +146,21 @@ export class CustomerService {
     // debit entry in POSService.updateOrderStatus.
     const opening = Number(customer.openingBalance) || 0;
     if (opening !== 0) {
-      try {
-        await prisma.customerLedger.create({
-          data: {
-            customerId: customer.id,
-            type: opening > 0 ? 'DEBIT' : 'CREDIT',
-            amount: Math.abs(opening),
-            paymentMode: 'CASH',
-            referenceType: 'OPENING_BALANCE',
-            referenceId: customer.id,
-            note: 'Opening balance'
-          }
-        });
-      } catch (ledgerErr) {
-        console.error('[Accounting] Failed to post opening balance ledger entry', ledgerErr);
-      }
+      await tx.customerLedger.create({
+        data: {
+          customerId: customer.id,
+          type: opening > 0 ? 'DEBIT' : 'CREDIT',
+          amount: Math.abs(opening),
+          paymentMode: 'CASH',
+          referenceType: 'OPENING_BALANCE',
+          referenceId: customer.id,
+          note: 'Opening balance'
+        }
+      });
     }
 
     return customer;
+   });
   }
 
   static async update(id: string, data: {

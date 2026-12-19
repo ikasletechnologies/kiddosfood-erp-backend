@@ -74,7 +74,7 @@ export class PayrollController {
 
   static async getPayrolls(req: Request, res: Response) {
     try {
-      const payrolls = await PayrollService.getPayrolls();
+      const payrolls = await PayrollService.getPayrolls(req.query.franchiseId as string | undefined);
       res.json(payrolls);
     } catch (error: any) {
       res.status(500).json({ error: error.message });

@@ -3,7 +3,7 @@ import prisma from '../../lib/prisma';
 import { ProcurementService } from '../procurement/procurement.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { PurchaseLotsService } from '../inventory/purchase-lots.service';
-import { assertSameBooks, VendorScope } from '../procurement/purchase-scope';
+import { VendorScope } from '../procurement/purchase-scope';
 import { purchaseLineTax } from '../procurement/purchase-tax';
 import { syncPOReceiptState } from '../procurement/po-fulfilment';
 import { AppError } from '../../middleware/error.middleware';
@@ -133,28 +133,54 @@ export class PurchaseService {
      notes?: string;
      items: Array<{ itemName: string; quantity: number; unit: string; quotedRate: number; notes?: string }>;
   }) {
-     await assertSameBooks(prisma, data.vendorId, { franchiseId: null }); // RFQs are HQ's
+     if (!data?.vendorId) throw new AppError('Vendor is required.', 400);
+     if (!Array.isArray(data.items) || data.items.length === 0) throw new AppError('At least one quotation item is required.', 400);
+     for (const item of data.items) {
+       if (!item?.itemName?.trim() || !item?.unit?.trim()) throw new AppError('Every quotation item needs an item name and unit.', 400);
+       if (!Number.isFinite(item.quantity) || item.quantity <= 0) throw new AppError('Every quotation item needs a finite quantity greater than zero.', 400);
+       if (!Number.isFinite(item.quotedRate) || item.quotedRate < 0) throw new AppError('Every quotation item needs a finite quoted rate of zero or more.', 400);
+     }
+     const validUntil = data.validUntil ? new Date(data.validUntil) : null;
+     if (validUntil && (isNaN(validUntil.getTime()) || validUntil.getTime() < new Date().setHours(0, 0, 0, 0))) {
+       throw new AppError('Valid until must be a valid date that is not in the past.', 400);
+     }
      const totalAmount = data.items.reduce((s, i) => s + i.quantity * i.quotedRate, 0);
+     if (!Number.isFinite(totalAmount)) throw new AppError('Quotation total is too large.', 400);
 
-     return prisma.vendorQuotation.create({
-        data: {
-           rfqId,
-           vendorId: data.vendorId,
-           totalAmount,
-           validUntil: data.validUntil ? new Date(data.validUntil) : null,
-           notes: data.notes,
-           status: 'PENDING',
-           items: {
-              create: data.items.map(item => ({
-                 itemName: item.itemName,
-                 quantity: item.quantity,
-                 unit: item.unit,
-                 quotedRate: item.quotedRate,
-                 notes: item.notes
-              }))
-           }
-        },
-        include: { vendor: true, items: true }
+     return prisma.$transaction(async (tx) => {
+       // Locking the RFQ serializes quote submissions, including two requests
+       // from the same vendor that arrive together.
+       const locked: any[] = await tx.$queryRaw`SELECT id, status FROM "RequestForQuotation" WHERE id = ${rfqId} FOR UPDATE`;
+       if (!locked.length) throw new AppError('RFQ not found.', 404);
+       if (locked[0].status !== 'OPEN') throw new AppError('Only an OPEN RFQ can accept quotations.', 409);
+
+       const vendor = await tx.vendor.findUnique({ where: { id: data.vendorId } });
+       if (!vendor) throw new AppError('Vendor not found.', 404);
+       if (vendor.franchiseId !== null) throw new AppError('RFQs can only accept quotations from HQ vendors.', 400);
+       if (vendor.status !== 'ACTIVE') throw new AppError('Only an ACTIVE vendor can submit a quotation.', 409);
+       const duplicate = await tx.vendorQuotation.findFirst({ where: { rfqId, vendorId: data.vendorId }, select: { id: true } });
+       if (duplicate) throw new AppError('This vendor has already quoted on this RFQ.', 409);
+
+       return tx.vendorQuotation.create({
+          data: {
+             rfqId,
+             vendorId: data.vendorId,
+             totalAmount,
+             validUntil,
+             notes: data.notes,
+             status: 'PENDING',
+             items: {
+                create: data.items.map(item => ({
+                   itemName: item.itemName.trim(),
+                   quantity: item.quantity,
+                   unit: item.unit.trim(),
+                   quotedRate: item.quotedRate,
+                   notes: item.notes
+                }))
+             }
+          },
+          include: { vendor: true, items: true }
+       });
      });
   }
 
