@@ -344,6 +344,7 @@ export class FinanceController {
       const invoice = await FinanceService.createInvoice({
         ...req.body,
         deferFulfillment: req.originalUrl.startsWith('/api/sales/invoices') && !req.body.sourceDeliveryChallanId && !req.body.sourceFranchiseOrderId,
+        onlineOrder: undefined, // only the Online Orders screen bills at the store's prices
         franchiseId,
         actor: user,
         createdBy: user?.fullName || user?.email || 'System'

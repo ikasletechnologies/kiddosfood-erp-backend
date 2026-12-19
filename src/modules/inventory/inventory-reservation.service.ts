@@ -13,11 +13,11 @@ export class InventoryReservationService {
   }
 
   /**
-   * Creates an inventory reservation for a given FranchiseOrder, locking the specific FIFO layers.
+   * Creates an inventory reservation for a franchise order (its id) or an online order, locking the specific FIFO layers.
    */
   static async reserveStock(
     tx: any,
-    franchiseOrderId: string,
+    heldFor: string | { onlineOrderId: string },
     // batchId: take this exact lot, not the oldest one.
     items: { productId: string, inventoryItemId: string, quantity: number, batchId?: string }[],
     warehouseId?: string
@@ -25,7 +25,7 @@ export class InventoryReservationService {
     // 1. Create the reservation header
     const reservation = await tx.inventoryReservation.create({
       data: {
-        franchiseOrderId,
+        ...(typeof heldFor === 'string' ? { franchiseOrderId: heldFor } : heldFor),
         status: 'ACTIVE',
       }
     });

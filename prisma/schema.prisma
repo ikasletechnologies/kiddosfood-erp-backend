@@ -2783,14 +2783,71 @@ enum ReservationStatus {
 
 model InventoryReservation {
   id               String            @id @default(uuid())
-  franchiseOrderId String            @unique
+  // Held for a franchise order or for an online-store order.
+  franchiseOrderId String?           @unique
+  onlineOrderId    String?           @unique
   status           ReservationStatus @default(ACTIVE)
   createdAt        DateTime          @default(now())
   updatedAt        DateTime          @updatedAt
   releasedAt       DateTime?
 
-  order       FranchiseOrder                   @relation(fields: [franchiseOrderId], references: [id])
+  order       FranchiseOrder?                  @relation(fields: [franchiseOrderId], references: [id], onDelete: Restrict)
+  onlineOrder OnlineOrder?                     @relation(fields: [onlineOrderId], references: [id])
   allocations InventoryReservationAllocation[]
+}
+
+/// An order paid on the online store. status: NEW, PACKED, SHIPPED, DELIVERED,
+/// CANCELLED. Stock is held from the moment it arrives; the invoice
+/// (erpOrderId) is made when it ships.
+model OnlineOrder {
+  id             String                @id @default(uuid())
+  storeOrderId   String                @unique
+  orderNumber    String                @unique
+  status         String                @default("NEW")
+  customerName   String
+  customerPhone  String?
+  customerEmail  String?
+  address        Json
+  // Online prices include GST.
+  subtotal       Float
+  discount       Float                 @default(0)
+  deliveryFee    Float                 @default(0)
+  total          Float
+  paymentRef     String?
+  notes          String?
+  courierName    String?
+  trackingNumber String?
+  // What stops the order (unknown SKU, not enough stock); null = nothing.
+  problem        String?
+  erpOrderId     String?               @unique
+  // The last status the store confirmed, and why the latest one is not sent.
+  storeStatus    String?
+  syncError      String?
+  placedAt       DateTime
+  packedAt       DateTime?
+  shippedAt      DateTime?
+  deliveredAt    DateTime?
+  cancelledAt    DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+  items          OnlineOrderItem[]
+  reservation    InventoryReservation?
+
+  @@index([status, placedAt])
+}
+
+model OnlineOrderItem {
+  id            String      @id @default(uuid())
+  onlineOrderId String
+  storeItemId   String?
+  sku           String?
+  name          String
+  quantity      Float
+  unitPrice     Float
+  productId     String?
+  order         OnlineOrder @relation(fields: [onlineOrderId], references: [id], onDelete: Cascade)
+
+  @@index([onlineOrderId])
 }
 
 model InventoryReservationAllocation {

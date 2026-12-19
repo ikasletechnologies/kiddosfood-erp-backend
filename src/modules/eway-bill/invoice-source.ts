@@ -85,7 +85,7 @@ export class InvoiceEwbSource {
     const tax=round(items.reduce((s:number,l:any)=>s+l.taxableAmount*(l.cgstRate+l.sgstRate+l.igstRate)/100,0));
     const relatedIds = challans.length === 1 && !splitMovement ? [challans[0].id] : [];
     const kind = String(order.orderType || '').toUpperCase();
-    const regular = ['DINE_IN','TAKE_AWAY','DELIVERY','TAX_INVOICE','SALE_INVOICE','SALE','POS'].includes(kind);
+    const regular = ['DINE_IN','TAKE_AWAY','DELIVERY','TAX_INVOICE','SALE_INVOICE','SALE','POS','ONLINE'].includes(kind);
     const classification = kind === 'EXPORT' ? {supplyType:'O',subSupplyType:'3',docType:'INV'} : kind === 'SALES_RETURN' ? {supplyType:'I',subSupplyType:'7',docType:'CHL'} : regular ? {supplyType:'O',subSupplyType:'1',docType:'INV'} : {supplyType:'O',subSupplyType:'8',docType:'OTH'};
     if (!regular && !['EXPORT','SALES_RETURN'].includes(kind)) warnings.push('Source transaction classification is not recognised. Confirm supply, sub-supply and document type before export.');
     return { invoice, warnings, splitMovement, relatedIds, payload: {

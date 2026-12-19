@@ -59,6 +59,7 @@ import AlertRoutes from './modules/alerts/alert.routes';
 import EWayBillRoutes from './modules/eway-bill/ewaybill.routes';
 import AttachmentRoutes from './modules/attachments/attachment.routes';
 import ChatRoutes from './modules/chat/chat.routes';
+import OnlineOrderRoutes, { storeEvents } from './modules/online-store/online-store.routes';
 import FranchiseDocumentRoutes from './modules/franchise/franchise-document.routes';
 import {documentJsonLimit} from './modules/franchise/franchise-document.validation';
 import bcrypt from 'bcryptjs';
@@ -86,6 +87,8 @@ app.use('/api/attachments', express.json({ limit: '8mb' }));
 app.use('/api/franchise', express.json({limit:Math.max(8*1024*1024,documentJsonLimit)}));
 // Word recipe import: a .docx of up to 10 MB, base64-encoded.
 app.use('/api/recipe-imports', express.json({ limit: '15mb' }));
+// The signature on a store message covers the exact bytes sent.
+app.use('/api/store', express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as any).rawBody = buf.toString('utf8'); } }));
 app.use(express.json());
 
 app.use(requestLog);
@@ -110,6 +113,10 @@ app.get('/', (_req: Request, res: Response) => {
 app.get('/health', async (_req: Request, res: Response) => {
   res.json({ status: 'ok', message: 'Food ERP API is running' });
 });
+
+// Online store
+app.use('/api/store', storeEvents);
+app.use('/api/online-orders', OnlineOrderRoutes);
 
 // Warehouse Management
 app.get('/api/warehouses/next-code', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.getNextWarehouseCode);

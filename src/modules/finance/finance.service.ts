@@ -204,6 +204,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { creditNotesOf, debitNotesWhere, gstBooks, GstBooks, gstPartiesFor, inwardFromHq, sumNotes } from './gst-registration';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
+import { takeOnlineOrderForBilling } from '../online-store/online-order-billing';
 import { booksWhere, vendorBalances } from './books-scope';
 import { nextFreeNumber } from '../../utils/free-number.util';
 import { lockVendor, postVendorLedger, readBillOutstanding, syncVendorSettlement } from '../procurement/vendor-settlement';
@@ -2635,6 +2636,8 @@ export class FinanceService {
       discount?: number;
       discountPct?: number;
       discountAmount?: number;
+      /** Online orders only: the GST inside the price paid. */
+      taxAmount?: number;
       batchNumber?: string;
       // Finished-goods lot (Set Price) this line sells from; its price and
       // the exact lot deduction replace the master price / named batch.
@@ -2650,6 +2653,8 @@ export class FinanceService {
     sourceFranchiseOrderId?: string;
     sourceQuotationId?: string;
     sourceDeliveryChallanId?: string;
+    /** Ships this online order: the customer already paid the store's prices, so those are billed, not the price master's. */
+    onlineOrder?: { id: string; account: { id: string; franchiseId: string | null }; courierName?: string | null; trackingNumber?: string | null };
     roundOff?: number;
     roundOffEnabled?: boolean;
     stateOfSupply?: string;
@@ -2719,6 +2724,8 @@ export class FinanceService {
         });
         if (invoiced) throw new AppError(`Franchise order ${sourceFranchiseOrder.orderNumber} already has invoice ${invoiced.invoiceNum}. Cancel that invoice before creating another.`, 409);
       }
+
+      const online = data.onlineOrder ? await takeOnlineOrderForBilling(tx, data.onlineOrder.id) : null;
 
       let sourceChallan: any = null;
       if (data.sourceDeliveryChallanId) {
@@ -3037,7 +3044,8 @@ export class FinanceService {
           // A chosen lot only fixes which stock (and cost) the line draws
           // from; the price is the product's channel price either way.
           if (lotLine) gst = lotLine.taxPercent;
-          assertBillablePrice(product, rate);
+          if (online) { rate = Number(item.rate); gst = Number(item.gst); }
+          else assertBillablePrice(product, rate);
           if (resolvedInvoicePartyType === 'CUSTOMER') {
             autoDiscountType = inv?.discountType || product?.discountType || 'PERCENT';
             autoDiscountValue = Number(inv?.discountValue ?? product?.discountValue ?? 0);
@@ -3076,7 +3084,7 @@ export class FinanceService {
         // consistent with the dollar amount for record-keeping.
         discountPct = itemSubtotal > 0 ? (itemDiscount / itemSubtotal) * 100 : 0;
         const itemTaxableAmount = Math.max(0, itemSubtotal - itemDiscount);
-        const itemTax = Math.round(itemTaxableAmount * gst) / 100;
+        const itemTax = online && item.taxAmount !== undefined ? item.taxAmount : Math.round(itemTaxableAmount * gst) / 100;
 
         subTotal += itemSubtotal;
         if (!data.discountAmount) {
@@ -3164,7 +3172,7 @@ export class FinanceService {
           customerId: data.partyType === 'CUSTOMER' ? (data.customerId || data.partyId) : null,
           customerName: resolvedCustomerName,
           franchiseId: sellerFranchiseId,
-          orderType: 'DINE_IN',
+          orderType: online ? 'ONLINE' : 'DINE_IN',
           status: 'COMPLETED',
           subTotal,
           taxAmount: totalTax,
@@ -3193,6 +3201,17 @@ export class FinanceService {
           notes: data.notes || null,
         }
       });
+
+      if (online) {
+        await tx.onlineOrder.update({
+          where: { id: online.id },
+          data: { status: 'SHIPPED', shippedAt: new Date(), erpOrderId: order.id, courierName: data.onlineOrder!.courierName ?? null, trackingNumber: data.onlineOrder!.trackingNumber ?? null },
+        });
+        await writeAuditLog(tx, {
+          module: 'ONLINE_ORDER', action: 'SHIPPED', recordId: online.id, newValue: { orderNumber: online.orderNumber, invoiceNum },
+          actor: data.actor ? { userId: data.actor.userId, role: data.actor.role, franchiseId: data.actor.franchiseId ?? null } : null,
+        });
+      }
 
       if (sourceChallan) {
         await tx.deliveryChallan.update({
@@ -3282,9 +3301,10 @@ export class FinanceService {
           amount: received,
           flow: 'IN',
           status: 'PAID',
-          sourceAccount: targetType,
+          sourceAccount: data.onlineOrder?.account.id || targetType,
           method: paymentMode,
-          franchiseId: data.franchiseId,
+          franchiseId: data.onlineOrder ? data.onlineOrder.account.franchiseId : data.franchiseId,
+          ...(online?.paymentRef ? { reference: online.paymentRef } : {}),
           invoiceId: invoice.id,
           orderId: order.id,
           entityType: isNonCustomerParty ? data.partyType : 'CUSTOMER',
