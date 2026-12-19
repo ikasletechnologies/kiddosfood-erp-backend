@@ -1,6 +1,7 @@
 import { Server as SocketIOServer } from 'socket.io';
 import { Server as HttpServer } from 'http';
 import { JwtUtil } from './jwt.util';
+import { allowedOrigins } from './allowed-origins';
 
 const HQ_ROOM = 'super-admin';
 const franchiseRoom = (franchiseId: string) => `franchise:${franchiseId}`;
@@ -10,7 +11,7 @@ class SocketService {
 
   public init(httpServer: HttpServer) {
     this._io = new SocketIOServer(httpServer, {
-      cors: { origin: '*', methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] }
+      cors: { origin: allowedOrigins.length ? allowedOrigins : '*', methods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'] }
     });
 
     // Orders carry customer names and amounts: only a signed-in user may

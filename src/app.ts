@@ -64,14 +64,13 @@ import {documentJsonLimit} from './modules/franchise/franchise-document.validati
 import bcrypt from 'bcryptjs';
 import prisma from './lib/prisma';
 import { limitFailures } from './middleware/attempt-limit.middleware';
+import { allowedOrigins } from './lib/allowed-origins';
 import { fromBody, ownFranchiseOnly, ownParty, ownPurchaseRefs, owns, reportBranch } from './middleware/branch-scope.middleware';
 
 console.log('📦 BACKEND APP INITIALIZING...');
 
 const app: Express = express();
 
-// CORS_ORIGIN: comma-separated web addresses allowed to call this API. Empty allows all, as before.
-const allowedOrigins = (process.env.CORS_ORIGIN || '').split(',').map(o => o.trim()).filter(Boolean);
 app.use(cors(allowedOrigins.length ? { origin: allowedOrigins } : undefined));
 app.disable('x-powered-by');
 app.use((_req, res, next) => {

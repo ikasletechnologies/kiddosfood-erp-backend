@@ -41,9 +41,21 @@ export async function vendorLedgerBalance(tx: any, vendorId: string): Promise<nu
 /** Adds a ledger row with the true balance after it. The caller holds lockVendor. */
 export async function postVendorLedger(tx: any, row: { vendorId: string; type: 'CREDIT' | 'DEBIT'; amount: number; [field: string]: any }) {
   const balance = await vendorLedgerBalance(tx, row.vendorId);
-  return tx.vendorLedger.create({
+  const created = await tx.vendorLedger.create({
     data: { paymentMode: 'CASH', ...row, balanceAfterTransaction: r2(row.type === 'CREDIT' ? balance + row.amount : balance - row.amount) } as any,
   });
+  // A row dated before others (a backdated payment or return) changes every balance after it.
+  const later = await tx.vendorLedger.findFirst({ where: { vendorId: row.vendorId, createdAt: { gt: created.createdAt } }, select: { id: true } });
+  if (!later) return created;
+  const rows = await tx.vendorLedger.findMany({ where: { vendorId: row.vendorId }, orderBy: [{ createdAt: 'asc' }, { id: 'asc' }], select: { id: true, type: true, amount: true, balanceAfterTransaction: true, createdAt: true } });
+  let running = 0;
+  for (const r of rows) {
+    running = r2(running + (r.type === 'CREDIT' ? r.amount : -r.amount));
+    if (r.createdAt < created.createdAt || Math.abs(r.balanceAfterTransaction - running) < 0.005) continue;
+    await tx.vendorLedger.update({ where: { id: r.id }, data: { balanceAfterTransaction: running } });
+    if (r.id === created.id) created.balanceAfterTransaction = running;
+  }
+  return created;
 }
 
 /** Value sent back to the vendor, per bill. */

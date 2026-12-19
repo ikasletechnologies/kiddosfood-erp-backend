@@ -380,8 +380,7 @@ export class ProductionCostingService {
 
   /**
    * Cost preview for a packaging request, without writing anything. Uses
-   * the same bulk-lot order startPackaging consumes (FIFO across the bulk
-   * pool) and the same calculation packageAndConfirm posts.
+   * the same lots startPackaging consumes (this batch's own, oldest first) and the same calculation packageAndConfirm posts.
    */
   static async previewPackagingCost(batchId: string, input: {
     rows: Array<{ packetSize: string; packedQty: number; damagedQty?: number; productId?: string; sellingPrice?: number }>;
@@ -403,16 +402,16 @@ export class ProductionCostingService {
       : normalizeExpenseLines(input.expenses, categories, rowsIn.length);
     const yieldUnit = batch.production?.recipe?.yieldUnit || 'KG';
 
-    // Bulk lots in the order startPackaging draws them. A batch still
-    // awaiting release has no lot yet; it joins the pool last at its own cost.
+    // This batch's own bulk lots, in the order consumeBulkSource draws them.
+    // A batch still awaiting release has no lot yet; it counts at its own cost.
     const invFranchiseId = await FranchiseService.toInventoryScopeId(prisma, franchiseId);
     let bulkItem: any = null;
     try { bulkItem = await resolveBulkItem(prisma, batch, invFranchiseId); } catch { bulkItem = null; }
     const bulkUnit = bulkItem?.unit || yieldUnit;
     const lots: Array<{ available: number; unitCost: number }> = bulkItem
       ? (await prisma.inventoryBatch.findMany({
-          where: { inventoryItemId: bulkItem.id, currentQty: { gt: 0 }, status: 'APPROVED', OR: [{ expDate: null }, { expDate: { gte: expiryCutoff() } }] },
-          orderBy: [{ mfgDate: 'asc' }, { createdAt: 'asc' }],
+          where: { inventoryItemId: bulkItem.id, productBatchId: batch.id, productPackagingId: null, currentQty: { gt: 0 }, status: 'APPROVED', OR: [{ expDate: null }, { expDate: { gte: expiryCutoff() } }] },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           select: { currentQty: true, unitCost: true },
         })).map((l) => ({ available: l.currentQty, unitCost: l.unitCost || 0 }))
       : [];

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 function formatReferenceType(ref: string): string {
   if (!ref) return '—';
   return ref.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, c => c.toUpperCase());
@@ -140,6 +141,25 @@ function roundCents(value: number): number {
 // Deliberately never falls back to Product.basePrice — that's a selling
 // price, not a cost, and using it inflates every item's apparent margin to
 // (price - price) = 0 whenever the real cost is unknown.
+/** Fixes each line's cost from the stock movements that already took its goods out. Lines whose issue is not found stay open. */
+async function setCostFromIssue(tx: any, lines: Array<{ id: string; productId: string; quantity: number; unit: string }>, refs: Array<{ referenceType: string; referenceId: string }>) {
+  if (!refs.length) return;
+  const moves = await tx.stockMovement.findMany({
+    where: { OR: refs, quantity: { lt: 0 } },
+    select: { itemId: true, quantity: true, baseQty: true, unitCost: true, item: { select: { sku: true } } },
+  });
+  for (const line of lines) {
+    const product = await tx.product.findUnique({ where: { id: line.productId }, select: { sku: true } });
+    const own = moves.filter((m: any) => product?.sku && m.item?.sku === product.sku);
+    const issued = own.reduce((s: number, m: any) => s + Math.abs(m.baseQty ?? m.quantity), 0);
+    if (!(issued > 0) || !(line.quantity > 0)) continue;
+    const unitCost = own.reduce((s: number, m: any) => s + Math.abs(m.baseQty ?? m.quantity) * (m.unitCost || 0), 0) / issued;
+    const { requiredBaseQty } = await InventoryService.convertUnitToBase(own[0].itemId, line.unit || 'NONE', line.quantity, tx);
+    const totalCost = unitCost * requiredBaseQty;
+    await tx.orderItem.update({ where: { id: line.id }, data: { totalCost, unitCost: totalCost / line.quantity } });
+  }
+}
+
 function resolveOrderItemCost(
   item: { totalCost?: number | null; quantity: number; product?: any },
   invItemMap: Map<string, any>
@@ -184,6 +204,7 @@ import { AppError } from '../../middleware/error.middleware';
 import { creditNotesOf, debitNotesWhere, gstBooks, GstBooks, gstPartiesFor, inwardFromHq, sumNotes } from './gst-registration';
 import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmin, ActingUser } from '../../utils/ownership.util';
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
+import { booksWhere, vendorBalances } from './books-scope';
 import { nextFreeNumber } from '../../utils/free-number.util';
 import { lockVendor, postVendorLedger, readBillOutstanding, syncVendorSettlement } from '../procurement/vendor-settlement';
 import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
@@ -460,6 +481,8 @@ export class FinanceService {
       } : {})
     };
 
+    const books = await booksWhere(filters.franchiseId);
+
     // 1. Revenue
     const sales = await prisma.invoice.findMany({
       where: {
@@ -471,9 +494,7 @@ export class FinanceService {
     });
 
     // Fetch all inventory items for mapping
-    const inventoryItems = await prisma.inventoryItem.findMany({
-      where: filters.franchiseId ? { franchiseId: filters.franchiseId } : {}
-    });
+    const inventoryItems = await prisma.inventoryItem.findMany({ where: books });
     const invItemMap = new Map(inventoryItems.map(i => [i.sku, i]));
 
     let totalRevenue = 0;
@@ -550,7 +571,7 @@ export class FinanceService {
     // already-incurred purchase.
     const purchaseAggregate = await prisma.vendorInvoice.aggregate({
       where: {
-        procurementOrder: { franchiseId: filters.franchiseId, status: { not: 'CANCELLED' } },
+        procurementOrder: { ...books, status: { not: 'CANCELLED' } },
         ...buildBillDateFilter(filters.startDate, filters.endDate)
       },
       _sum: { amount: true, cgst: true, sgst: true, igst: true }
@@ -562,7 +583,7 @@ export class FinanceService {
     const expenses = await prisma.expense.aggregate({
       where: {
         ...(start || end ? { date: dateQuery } : {}),
-        franchiseId: filters.franchiseId,
+        ...books,
         isCancelled: false
       },
       _sum: { amount: true }
@@ -595,7 +616,7 @@ export class FinanceService {
    */
   static async getInventoryValuationReport(franchiseId?: string) {
     const items = await prisma.inventoryItem.findMany({
-      where: franchiseId ? { franchiseId } : {},
+      where: await booksWhere(franchiseId),
       orderBy: { name: 'asc' }
     });
 
@@ -2724,6 +2745,7 @@ export class FinanceService {
       let totalTax = 0;
 
       const orderItemsData: {
+        id: string;
         productId: string;
         quantity: number;
         unit: string;
@@ -2811,6 +2833,7 @@ export class FinanceService {
         batchNumber?: string;
         inventoryBatchId?: string;
         lotNumber?: string;
+        lineIdx: number;
       }> = [];
       // Base qty already claimed per "inventoryItemId|batchNumber", so two
       // lines drawing on the same lot are checked against its combined stock.
@@ -2947,6 +2970,7 @@ export class FinanceService {
               batchNumber: checkBatch || undefined,
               inventoryBatchId: lotLine?.lotId,
               lotNumber: lotLine?.lotNumber,
+              lineIdx,
             });
             if (lotLine && lotLine.inventoryItemId !== invItem.id) {
               throw new Error(`Lot ${lotLine.lotNumber} is not held in the seller's stock of "${prod?.name || invItem.name}".`);
@@ -2964,7 +2988,9 @@ export class FinanceService {
         // only used below if the client sent no explicit discount at all.
         let autoDiscountType = 'PERCENT';
         let autoDiscountValue = 0;
+        let lineProductId = '';
 
+        if (!item.productId) throw new AppError(`Select a product for "${item.productName || 'the invoice line'}". An invoice line must be a product from the list.`, 400);
         if (item.productId) {
           let product = await tx.product.findUnique({ where: { id: item.productId } });
           if (!product) {
@@ -2997,6 +3023,10 @@ export class FinanceService {
             // accepting a submitted ₹1). Reject instead of guessing.
             throw new Error(`Cannot price line item "${item.productName || item.productId}" — productId "${item.productId}" does not match any known Product or InventoryItem. Remove the reference to use a free-text price, or fix the id.`);
           }
+          // The line is stored against the product, whichever id the caller sent.
+          if (!product && inv?.sku) product = await tx.product.findFirst({ where: { sku: inv.sku } });
+          if (!product) throw new AppError(`"${item.productName || inv?.name}" is a stock item without a product. Create the product first, then bill it.`, 400);
+          lineProductId = product.id;
           const prices = targetSku ? await resolveSkuPriceMaster(tx, targetSku) || inv : inv;
           const channelPrice =
             resolvedInvoicePartyType === 'DEALER' ? prices?.dealerPrice :
@@ -3038,14 +3068,15 @@ export class FinanceService {
         } else {
           itemDiscount = 0;
         }
-        itemDiscount = Math.max(0, Math.min(itemDiscount, itemSubtotal));
+        // To the paisa, as the invoice screen shows it.
+        itemDiscount = Math.round(Math.max(0, Math.min(itemDiscount, itemSubtotal)) * 100) / 100;
         // Reflect whatever discount actually got applied (including the
         // Customer Retail Discount auto-fill above) in the stored percent,
         // not just an explicitly-submitted one — keeps OrderItem.discountPct
         // consistent with the dollar amount for record-keeping.
         discountPct = itemSubtotal > 0 ? (itemDiscount / itemSubtotal) * 100 : 0;
         const itemTaxableAmount = Math.max(0, itemSubtotal - itemDiscount);
-        const itemTax = itemTaxableAmount * (gst / 100);
+        const itemTax = Math.round(itemTaxableAmount * gst) / 100;
 
         subTotal += itemSubtotal;
         if (!data.discountAmount) {
@@ -3054,7 +3085,8 @@ export class FinanceService {
         totalTax += itemTax;
 
         orderItemsData.push({
-          productId: item.productId || '',
+          id: randomUUID(),
+          productId: lineProductId,
           quantity: qty,
           unit: item.unit || 'NONE',
           price: rate,
@@ -3310,7 +3342,7 @@ export class FinanceService {
           : ded.batchNumber
             ? await InventoryService.depleteNamedBatch(tx, ded.inventoryItem.id, ded.batchNumber, ded.requiredBaseQty)
             : undefined;
-        await InventoryService.recordMovement(tx, {
+        const { fifo } = await InventoryService.recordMovement(tx, {
           itemId: ded.inventoryItem.id,
           type: 'SALES_OUT',
           quantity: -ded.orderItemQty,
@@ -3321,6 +3353,15 @@ export class FinanceService {
           note: `Sale auto-deduction for Invoice ${invoiceNum} (Product: ${ded.product.name}${ded.lotNumber ? `, Lot: ${ded.lotNumber}` : ded.batchNumber ? `, Batch: ${ded.batchNumber}` : ''})`,
           precalculatedFifo
         });
+        // What these goods cost us, fixed on the day of sale (as POS does).
+        const untracked = Math.max(0, ded.requiredBaseQty - (fifo?.consumedFromBatches || 0));
+        const totalCost = (fifo?.totalCost || 0) + untracked * (ded.inventoryItem.costPrice || 0);
+        await tx.orderItem.update({ where: { id: orderItemsData[ded.lineIdx].id }, data: { totalCost, unitCost: totalCost / ded.orderItemQty } });
+      }
+      // Goods that had already left on the challan or the franchise order keep the cost they left at.
+      if (!deferred && noStockIssue) {
+        const refs = sourceChallan ? await challanIssueRefs(tx, sourceChallan) : [{ referenceType: 'FRANCHISE_ORDER', referenceId: sourceFranchiseOrder!.id }];
+        await setCostFromIssue(tx, orderItemsData, refs);
       }
 
       await tx.order.update({
@@ -3967,11 +4008,12 @@ export class FinanceService {
         ...(end ? { lte: end } : {})
       }
     } : {};
+    const books = await booksWhere(franchiseId);
 
     // 1. Fetch Cash, Bank, and UPI accounts
     const accounts = await prisma.account.findMany({
       where: {
-        ...(franchiseId ? { franchiseId } : {}),
+        ...books,
         status: "ACTIVE"
       }
     });
@@ -3982,10 +4024,11 @@ export class FinanceService {
 
     // 2. Fetch Customer ledger entries for dynamic Sundry Debtors
     const customers = await prisma.customer.findMany({
-      where: { ...(franchiseId ? { franchiseId } : {}) },
+      where: books,
       include: {
         ledgerEntries: {
-          where: dateFilter
+          // A balance is everything up to the end date, opening balance included.
+          where: end ? { createdAt: { lte: end } } : {}
         }
       }
     });
@@ -4014,29 +4057,9 @@ export class FinanceService {
       }
     }
 
-    // 3. Fetch Procurement Orders to calculate Sundry Creditors liability.
-    // The liability owed per PO is the recognized VendorInvoice amount
-    // (GRN-actual-price-derived, via VendorInvoiceService.recognizeLiability)
-    // — not po.totalAmount, which is only the PO's ordered commitment and
-    // never reflects a GRN price override. po.paid is unaffected (already
-    // tracks real payments/advances against this PO) — only the liability
-    // side of the netting changes. A PO with no invoice yet (nothing
-    // received/billed) correctly contributes ₹0, not its full ordered value.
-    const pos = await prisma.procurementOrder.findMany({
-      where: {
-        ...(franchiseId ? { franchiseId } : {}),
-        status: { not: "CANCELLED" as any },
-        ...dateFilter
-      },
-      include: { invoices: true }
-    });
-
-    let sundryCreditorsBalance = 0;
-    for (const po of pos) {
-      const recognizedLiability = (po.invoices || []).reduce((sum, inv) => sum + (inv.amount || 0), 0);
-      const unpaid = recognizedLiability - (po.paid || po.advancePaid || 0);
-      sundryCreditorsBalance += unpaid;
-    }
+    // 3. Sundry Creditors: the vendor ledger holds bills, opening balances,
+    // payments, advances and debit notes, so it is the balance itself.
+    const sundryCreditorsBalance = (await vendorBalances(books, end)).reduce((sum, v) => sum + v.balance, 0);
 
     // 4. Calculate Sales Revenue
     const salesAggregate = await prisma.order.aggregate({
@@ -4054,7 +4077,7 @@ export class FinanceService {
     // so P&L and Trial Balance can no longer disagree on this figure.
     const purchaseAggregate = await prisma.vendorInvoice.aggregate({
       where: {
-        procurementOrder: { ...(franchiseId ? { franchiseId } : {}), status: { not: "CANCELLED" as any } },
+        procurementOrder: { ...books, status: { not: "CANCELLED" as any } },
         ...buildBillDateFilter(startDate, endDate)
       },
       _sum: { amount: true }
@@ -4070,7 +4093,7 @@ export class FinanceService {
     } : {};
     const expenseAggregate = await prisma.expense.aggregate({
       where: {
-        ...(franchiseId ? { franchiseId } : {}),
+        ...books,
         isCancelled: false,
         ...expenseDateFilter
       },
@@ -4109,10 +4132,13 @@ export class FinanceService {
     startDate?: Date;
     endDate?: Date;
   }) {
+    const books = await booksWhere(filters.franchiseId);
+    const { end: asOf } = parseInclusiveDates(filters.startDate, filters.endDate);
+
     // 1. Fetch Cash, Bank, and UPI accounts
     const accounts = await prisma.account.findMany({
       where: {
-        franchiseId: filters.franchiseId,
+        ...books,
         status: "ACTIVE"
       }
     });
@@ -4127,15 +4153,11 @@ export class FinanceService {
 
     // 3. Fetch Customer ledger entries for dynamic Sundry Debtors
     const customers = await prisma.customer.findMany({
-      where: { franchiseId: filters.franchiseId },
+      where: books,
       include: {
         ledgerEntries: {
-          where: {
-            createdAt: {
-              ...(filters.startDate ? { gte: filters.startDate } : {}),
-              ...(filters.endDate ? { lte: filters.endDate } : {})
-            }
-          }
+          // A balance is everything up to the end date, opening balance included.
+          where: asOf ? { createdAt: { lte: asOf } } : {}
         }
       }
     });
@@ -4157,29 +4179,11 @@ export class FinanceService {
       }
     }
 
-    // 4. Fetch Procurement Orders to calculate Sundry Creditors liability.
-    // Same fix as getTrialBalanceReport: liability per PO is the recognized
-    // VendorInvoice amount (GRN-actual-price-derived), not po.totalAmount
-    // (the PO's ordered commitment) — po.paid is untouched. A PO with no
-    // invoice yet correctly contributes ₹0.
-    const pos = await prisma.procurementOrder.findMany({
-      where: {
-        franchiseId: filters.franchiseId,
-        status: { not: "CANCELLED" },
-        createdAt: {
-          ...(filters.startDate ? { gte: filters.startDate } : {}),
-          ...(filters.endDate ? { lte: filters.endDate } : {})
-        }
-      },
-      include: { invoices: true }
-    });
-
-    let sundryCreditorsBalance = 0;
-    for (const po of pos) {
-      const recognizedLiability = (po.invoices || []).reduce((sum, inv) => sum + (inv.amount || 0), 0);
-      const unpaid = recognizedLiability - (po.paid || po.advancePaid || 0);
-      sundryCreditorsBalance += unpaid;
-    }
+    // 4. Vendors, from their ledger (see getTrialBalanceReport): what we owe
+    // is a liability, an advance a vendor still holds is our asset.
+    const vendors = await vendorBalances(books, asOf);
+    const sundryCreditorsBalance = vendors.reduce((sum, v) => sum + Math.max(0, v.balance), 0);
+    const vendorAdvances = vendors.reduce((sum, v) => sum + Math.max(0, -v.balance), 0);
 
     // 5. Fetch Profit & Loss metrics to align Net Profit accounting basis ((Revenue - COGS) - Expenses)
     const plReport = await this.getProfitAndLoss(filters);
@@ -4188,8 +4192,8 @@ export class FinanceService {
     const totalExpenses = plReport.expenses;
     const netProfit = plReport.netProfit;
 
-    const currentAssetsAmount = cashBalance + bankBalance + upiBalance + totalDebtorsDebit + inventoryValuation;
-    const currentLiabilitiesAmount = sundryCreditorsBalance >= 0 ? sundryCreditorsBalance : 0;
+    const currentAssetsAmount = cashBalance + bankBalance + upiBalance + totalDebtorsDebit + vendorAdvances + inventoryValuation;
+    const currentLiabilitiesAmount = sundryCreditorsBalance;
 
     // Build sundry debtors breakdown
     const sundryDebtors: { name: string; amount: number }[] = [];
@@ -4204,16 +4208,7 @@ export class FinanceService {
       if (net > 0) sundryDebtors.push({ name: cust.name, amount: net });
     }
 
-    // Build sundry creditors breakdown — same recognized-liability source as above.
-    const sundryCreditors: { name: string; amount: number }[] = [];
-    for (const po of pos) {
-      const recognizedLiability = (po.invoices || []).reduce((sum, inv) => sum + (inv.amount || 0), 0);
-      const unpaid = recognizedLiability - (po.paid || po.advancePaid || 0);
-      if (unpaid > 0) {
-        const vendor = await prisma.vendor.findUnique({ where: { id: po.vendorId } });
-        sundryCreditors.push({ name: vendor?.name || 'Vendor', amount: unpaid });
-      }
-    }
+    const sundryCreditors = vendors.filter(v => v.balance > 0).map(v => ({ name: v.name, amount: v.balance }));
 
     // Build individual account details
     const accountDetails = accounts.map(a => ({ name: a.name, type: a.type, balance: a.balance || 0 }));
@@ -4231,6 +4226,7 @@ export class FinanceService {
         { name: "Current Assets", amount: currentAssetsAmount > 0 ? currentAssetsAmount : 0, notes: "Includes Cash, Bank, Debtors, and Inventory Valuation" },
         { name: "  • Cash & Bank Liquidity", amount: cashBalance + bankBalance + upiBalance, notes: "Cash, Bank, and UPI accounts" },
         { name: "  • Sundry Debtors", amount: totalDebtorsDebit, notes: "Customer outstanding receivables" },
+        { name: "  • Advances to Vendors", amount: vendorAdvances, notes: "Paid to vendors, not yet billed" },
         { name: "  • Inventory Stock Valuation", amount: inventoryValuation, notes: "Stock in hand valued at cost price" },
         { name: "Other Assets", amount: 0, notes: "—" }
       ],
@@ -4424,7 +4420,7 @@ export class FinanceService {
         // ordered commitment.
         const purchAgg = await prisma.vendorInvoice.aggregate({
           where: {
-            procurementOrder: { franchiseId, status: { not: 'CANCELLED' } },
+            procurementOrder: { ...(await booksWhere(franchiseId)), status: { not: 'CANCELLED' } },
             ...buildBillDateFilter(month.from, month.to)
           },
           _sum: { amount: true }
@@ -5402,7 +5398,7 @@ export class FinanceService {
     // nothing.
     const invoices = await prisma.vendorInvoice.findMany({
       where: {
-        procurementOrder: { franchiseId, status: { not: 'CANCELLED' } },
+        procurementOrder: { ...(await booksWhere(franchiseId)), status: { not: 'CANCELLED' } },
         ...buildBillDateFilter(startDate, endDate)
       },
       include: { procurementOrder: { include: { vendor: true } } }

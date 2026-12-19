@@ -925,6 +925,23 @@ export class InventoryService {
       if (shortfall > 0.0001 && fifo.blockedQtyAvailable > 0) {
         throw new Error('Cannot complete: this item has recalled/blocked stock and there is insufficient non-recalled stock to fulfill the requested quantity.');
       }
+      // Selling, producing or sending out: expired, reserved or held lots may
+      // not be covered up by the item's total. Only stock that was never
+      // kept in lots may fill the gap.
+      if (shortfall > 0.0001 && ['SALES_OUT', 'PRODUCTION_OUT', 'TRANSFER_OUT'].includes(data.type)) {
+        const lots = await tx.inventoryBatch.findMany({ where: { inventoryItemId: data.itemId, currentQty: { gt: 0.0001 } }, select: { id: true, currentQty: true, status: true, expDate: true } });
+        const inLots = lots.reduce((s: number, l: any) => s + l.currentQty, 0);
+        if (updatedItem.currentStock + 0.0001 < inLots) {
+          const reserved = [...(await this.reservedQtyByLot(tx, lots.map((l: any) => l.id))).values()].reduce((s, q) => s + q, 0);
+          const expired = lots.filter((l: any) => l.status === 'EXPIRED' || isLotExpired(l.expDate)).reduce((s: number, l: any) => s + l.currentQty, 0);
+          const held = lots.filter((l: any) => !['APPROVED', 'EXPIRED'].includes(l.status) && !isLotExpired(l.expDate)).reduce((s: number, l: any) => s + l.currentQty, 0);
+          const why = [[expired, 'expired'], [reserved, 'reserved for orders'], [held, 'on hold']].filter(([q]) => (q as number) > 0.0001).map(([q, label]) => `${Math.round((q as number) * 1000) / 1000} ${label}`);
+          if (why.length) {
+            const usable = Math.max(0, Math.round((Math.abs(stockChange) - shortfall) * 1000) / 1000);
+            throw new AppError(`Not enough usable stock of "${updatedItem.name}". Usable: ${usable} ${updatedItem.unit || ''}, needed: ${Math.round(Math.abs(stockChange) * 1000) / 1000} (${why.join(', ')}).`, 400);
+          }
+        }
+      }
 
       // Only unambiguous when everything came from a single lot — a
       // movement that spans multiple batches has no single Batch ID to
@@ -1034,9 +1051,12 @@ export class InventoryService {
 
     let totalCost = 0;
     const consumptions: FifoConsumption[] = [];
+    // Stock reserved for an order is not free to take.
+    const reservedByLot = await this.reservedQtyByLot(tx, batches.map(b => b.id));
     for (const batch of batches) {
       if (remaining <= 0) break;
-      const consumeQty = Math.min(batch.currentQty, remaining);
+      const consumeQty = Math.min(Math.max(0, batch.currentQty - (reservedByLot.get(batch.id) || 0)), remaining);
+      if (consumeQty <= 0.0000001) continue;
       await tx.inventoryBatch.update({
         where: { id: batch.id },
         data: { currentQty: batch.currentQty - consumeQty }
@@ -1221,6 +1241,52 @@ export class InventoryService {
       unitCost,
       blockedQtyAvailable: 0,
     };
+  }
+
+  /** The lots (and their cost) that one document took out of an item, from its stock movements. */
+  static async issuedLots(tx: any, itemId: string, referenceType: string, referenceId: string): Promise<Array<{ batchId: string | null; qty: number; unitCost: number }>> {
+    const moves = await tx.stockMovement.findMany({ where: { itemId, referenceType, referenceId, quantity: { lt: 0 } }, orderBy: { createdAt: 'asc' } });
+    const layers: Array<{ batchId: string | null; qty: number; unitCost: number }> = [];
+    for (const m of moves) {
+      const total = Math.abs(m.baseQty ?? m.quantity);
+      const parts = Array.isArray(m.consumptionBreakdown) && m.consumptionBreakdown.length
+        ? (m.consumptionBreakdown as any[]).map(p => ({ batchId: p.batchId || null, qty: Number(p.qty) || 0, unitCost: Number(p.unitCost) || 0 }))
+        : [{ batchId: m.batchId || null, qty: total, unitCost: m.unitCost || 0 }];
+      const listed = parts.reduce((s, p) => s + p.qty, 0);
+      if (total - listed > 0.0001) parts.push({ batchId: null, qty: total - listed, unitCost: m.unitCost || 0 });
+      // One lot sent on several lines is still one lot.
+      for (const p of parts) {
+        const same = layers.find(l => l.batchId === p.batchId && Math.abs(l.unitCost - p.unitCost) < 0.0001);
+        if (same) same.qty += p.qty; else layers.push(p);
+      }
+    }
+    return layers;
+  }
+
+  /**
+   * Receives goods another branch sent, as the same lots: batch and lot
+   * number, dates and cost come along. What was never in a lot arrives as
+   * plain stock. `quantity` is in the sender's stock unit.
+   */
+  static async receiveIssuedLots(tx: any, data: { toItemId: string; fromItemId: string; quantity: number; type: string; referenceType: string; referenceId: string; note?: string; userId?: string }) {
+    const common = { itemId: data.toItemId, type: data.type, referenceType: data.referenceType, referenceId: data.referenceId, note: data.note, userId: data.userId };
+    let left = data.quantity;
+    for (const layer of await this.issuedLots(tx, data.fromItemId, data.referenceType, data.referenceId)) {
+      const qty = Math.min(left, layer.qty);
+      if (qty <= 0.0000001) continue;
+      const lot = layer.batchId ? await tx.inventoryBatch.findUnique({ where: { id: layer.batchId } }) : null;
+      if (!lot) continue;
+      await this.recordMovement(tx, { ...common, quantity: qty, receiveAtCost: {
+        unitCost: layer.unitCost, batchNumber: lot.batchNumber, lotNumber: lot.lotNumber || undefined,
+        mfgDate: lot.mfgDate, expDate: lot.expDate, productBatchId: lot.productBatchId || undefined,
+      } });
+      left -= qty;
+    }
+    if (left > 0.0000001) {
+      const [from, to] = await Promise.all([data.fromItemId, data.toItemId].map(id => tx.inventoryItem.findUnique({ where: { id }, select: { costPrice: true } })));
+      if (!(to?.costPrice > 0) && from?.costPrice > 0) await tx.inventoryItem.update({ where: { id: data.toItemId }, data: { costPrice: from.costPrice } });
+      await this.recordMovement(tx, { ...common, quantity: left, unitCost: from?.costPrice || undefined });
+    }
   }
 
   // Phase 3 (Sales/POS Return cost reversal): the inbound counterpart to

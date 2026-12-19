@@ -284,7 +284,9 @@ export class WarehouseService {
     const quantity = this.positiveQuantity(data.quantity);
     return prisma.$transaction(async (tx) => {
       const warehouse = await this.centralWarehouse(tx);
+      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${data.itemId!} FOR UPDATE`;
       const bin = await this.assertCentralBin(tx, warehouse.id, data.binId!);
+      await tx.$queryRaw`SELECT id FROM "WarehouseBin" WHERE id = ${bin.id} FOR UPDATE`;
       await this.assertBinCapacity(tx, bin, quantity);
       const item = await this.assertCentralItem(tx, warehouse.id, data.itemId!);
       const status = data.status || 'APPROVED';
@@ -301,6 +303,7 @@ export class WarehouseService {
     const quantity = this.positiveQuantity(data.quantity);
     return prisma.$transaction(async (tx) => {
       const warehouse = await this.centralWarehouse(tx);
+      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${data.itemId!} FOR UPDATE`;
       await this.assertCentralItem(tx, warehouse.id, data.itemId!);
       await this.assertCentralBin(tx, warehouse.id, data.binId!);
       const batchId = data.batchId || null;
@@ -324,8 +327,11 @@ export class WarehouseService {
     const quantity = this.positiveQuantity(data.quantity);
     return prisma.$transaction(async (tx) => {
       const warehouse = await this.centralWarehouse(tx);
+      await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${data.itemId!} FOR UPDATE`;
       await this.assertCentralItem(tx, warehouse.id, data.itemId!);
-      const [fromBin, toBin] = await Promise.all([this.assertCentralBin(tx, warehouse.id, data.fromBinId!), this.assertCentralBin(tx, warehouse.id, data.toBinId!)]);
+      const fromBin = await this.assertCentralBin(tx, warehouse.id, data.fromBinId!);
+      const toBin = await this.assertCentralBin(tx, warehouse.id, data.toBinId!);
+      await tx.$queryRaw`SELECT id FROM "WarehouseBin" WHERE id = ${toBin.id} FOR UPDATE`;
       const batchId = data.batchId || null;
       const available = await this.allocationBalance(tx, warehouse.id, data.itemId!, batchId, fromBin.id);
       if (quantity > available + 0.001) throw new Error(`Insufficient stock in ${fromBin.code}. Available quantity: ${available}.`);
@@ -723,6 +729,11 @@ export class WarehouseService {
         throw Object.assign(new Error('Inventory item not found.'), { status: 404 });
       }
 
+      const lockedBins = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM "WarehouseBin" WHERE id = ${data.newBinId} FOR UPDATE`;
+      if (!lockedBins.length) {
+        throw Object.assign(new Error('Invalid bin or warehouse'), { status: 400 });
+      }
+
       const [warehouse, bin, item] = await Promise.all([
         tx.warehouse.findUnique({
           where: { id: data.warehouseId },
@@ -752,6 +763,12 @@ export class WarehouseService {
       }
       if (!sameOwner) {
         throw Object.assign(new Error('The selected item does not belong to this warehouse.'), { status: 403 });
+      }
+
+      try {
+        await this.assertBinCapacity(tx, bin, quantity);
+      } catch (error: any) {
+        throw Object.assign(error, { status: 400 });
       }
 
       const batchId = data.batchId ? String(data.batchId).trim() : null;

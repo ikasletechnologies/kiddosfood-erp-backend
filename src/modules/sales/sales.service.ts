@@ -5063,14 +5063,18 @@ export class SalesService {
           precalculatedFifo,
         });
       } else if (sourceItem) {
-        await InventoryService.stockOut({
+        const { requiredBaseQty, unitId } = await InventoryService.convertUnitToBase(sourceItem.id, item.unit || 'NONE', item.quantity, tx);
+        await InventoryService.recordMovement(tx, {
           itemId: sourceItem.id,
-          quantity: item.quantity,
+          type: 'PRODUCTION_OUT',
+          quantity: -item.quantity,
+          baseQty: -requiredBaseQty,
+          transactionUnit: unitId,
           referenceType: 'DELIVERY_CHALLAN',
           referenceId: challan.id,
           note: `Dispatched DC ${challan.challanNumber}`,
           userId,
-        }, tx as any);
+        });
       }
     }
   }
@@ -5085,22 +5089,29 @@ export class SalesService {
   private static async receiveChallanStock(challan: any, userId: string, tx: any = prisma) {
     if (!challan.franchiseId) return; // if sent to customer/dealer directly, no receipt stock to handle (see section 21)
 
+    const targetScopeId = await FranchiseService.toInventoryScopeId(tx, challan.franchiseId);
+    const sourceId = challan.sourceFranchiseId || (await FranchiseService.getHqFranchiseOrNull(tx))?.id;
+    const receipts = new Map<string, { sourceItem: any | null; targetItem: any; quantity: number }>();
     for (const item of challan.items) {
       if (!item.productId) continue;
       const product = await tx.product.findUnique({ where: { id: item.productId } });
       if (!product || !product.sku) continue;
 
+      const sourceItem = sourceId ? await tx.inventoryItem.findFirst({
+        where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) }
+      }) : null;
+
       let targetItem = await tx.inventoryItem.findFirst({
-        where: { franchiseId: challan.franchiseId, sku: product.sku }
+        where: { franchiseId: targetScopeId, sku: product.sku }
       });
 
       if (!targetItem) {
         targetItem = await tx.inventoryItem.create({
           data: {
-            franchiseId: challan.franchiseId,
+            franchiseId: targetScopeId,
             sku: product.sku,
             name: product.name,
-            unit: item.unit || 'NONE',
+            unit: sourceItem?.unit || item.unit || 'NONE',
             category: 'FINISHED_GOOD',
             currentStock: 0,
             minimumStock: 0
@@ -5108,14 +5119,28 @@ export class SalesService {
         });
       }
 
-      await InventoryService.stockIn({
-        itemId: targetItem.id,
-        quantity: item.quantity,
-        referenceType: 'DELIVERY_CHALLAN',
-        referenceId: challan.id,
-        note: `Received DC ${challan.challanNumber}`,
-        userId
-      }, tx as any);
+      // Counted in the sender's stock unit, as the goods left.
+      const { requiredBaseQty } = await InventoryService.convertUnitToBase((sourceItem || targetItem).id, item.unit || 'NONE', item.quantity, tx);
+      const receipt = receipts.get(targetItem.id);
+      receipts.set(targetItem.id, { sourceItem, targetItem, quantity: (receipt?.quantity || 0) + requiredBaseQty });
+    }
+
+    for (const receipt of receipts.values()) {
+      const issued = receipt.sourceItem ? await InventoryService.issuedLots(tx, receipt.sourceItem.id, 'DELIVERY_CHALLAN', challan.id) : [];
+      if (issued.length) {
+        await InventoryService.receiveIssuedLots(tx, {
+          toItemId: receipt.targetItem.id,
+          fromItemId: receipt.sourceItem.id,
+          quantity: receipt.quantity,
+          type: 'TRANSFER_IN',
+          referenceType: 'DELIVERY_CHALLAN',
+          referenceId: challan.id,
+          note: `Received DC ${challan.challanNumber}`,
+          userId,
+        });
+      } else {
+        await InventoryService.stockIn({ itemId: receipt.targetItem.id, quantity: receipt.quantity, referenceType: 'DELIVERY_CHALLAN', referenceId: challan.id, note: `Received DC ${challan.challanNumber}`, userId }, tx as any);
+      }
     }
   }
 
@@ -5123,6 +5148,7 @@ export class SalesService {
     if (challan.sourceInvoiceId && await InvoiceFulfilmentService.reverse(tx, challan, userId)) return;
     const sourceId = challan.sourceFranchiseId || (await FranchiseService.getHqFranchiseOrNull())?.id;
     if (!sourceId) return; // no source franchise on the challan and no HQ configured — nothing to reverse against
+    const restores = new Map<string, { sourceItem: any; productIds: Set<string>; quantity: number }>();
     for (const item of challan.items) {
       if (!item.productId) continue;
 
@@ -5134,15 +5160,42 @@ export class SalesService {
       });
 
       if (sourceItem) {
-        await InventoryService.stockIn({
-          itemId: sourceItem.id,
-          quantity: item.quantity,
-          referenceType: 'DELIVERY_CHALLAN',
-          referenceId: challan.id,
-          note: `Reversed DC ${challan.challanNumber}`,
-          userId
-        }, tx as any);
+        const { requiredBaseQty } = await InventoryService.convertUnitToBase(sourceItem.id, item.unit || 'NONE', item.quantity, tx);
+        const restore = restores.get(sourceItem.id) || { sourceItem, productIds: new Set<string>(), quantity: 0 };
+        restore.productIds.add(item.productId);
+        restore.quantity += requiredBaseQty;
+        restores.set(sourceItem.id, restore);
       }
+    }
+
+    const returned = await tx.deliveryChallanReturnItem.findMany({
+      where: { return: { challanId: challan.id } },
+      select: { productId: true, quantity: true, unit: true },
+    });
+    for (const restore of restores.values()) {
+      let returnedQty = 0;
+      for (const item of returned) {
+        if (!item.productId || !restore.productIds.has(item.productId)) continue;
+        returnedQty += (await InventoryService.convertUnitToBase(restore.sourceItem.id, item.unit || 'NONE', item.quantity, tx)).requiredBaseQty;
+      }
+      let remaining = Math.max(0, restore.quantity - returnedQty);
+      if (remaining <= 0.0000001) continue;
+      const issued = await InventoryService.issuedLots(tx, restore.sourceItem.id, 'DELIVERY_CHALLAN', challan.id);
+      if (!issued.length) {
+        await InventoryService.stockIn({ itemId: restore.sourceItem.id, quantity: remaining, referenceType: 'DELIVERY_CHALLAN', referenceId: challan.id, note: `Reversed DC ${challan.challanNumber}`, userId }, tx as any);
+        continue;
+      }
+      const allocation: Array<{ batchId: string | null; qty: number; unitCost: number }> = [];
+      for (const layer of issued) {
+        if (remaining <= 0.0000001) break;
+        const qty = Math.min(remaining, layer.qty);
+        allocation.push({ ...layer, qty });
+        remaining -= qty;
+      }
+      const batched = allocation.filter(layer => layer.batchId);
+      const plainQty = allocation.filter(layer => !layer.batchId).reduce((sum, layer) => sum + layer.qty, 0);
+      if (batched.length) await InventoryService.restoreToBatches(tx, { itemId: restore.sourceItem.id, allocation: batched, movementType: 'TRANSFER_IN', referenceType: 'DELIVERY_CHALLAN', referenceId: challan.id, note: `Reversed DC ${challan.challanNumber}`, userId });
+      if (plainQty > 0.0000001) await InventoryService.stockIn({ itemId: restore.sourceItem.id, quantity: plainQty, type: 'TRANSFER_IN', referenceType: 'DELIVERY_CHALLAN', referenceId: challan.id, note: `Reversed DC ${challan.challanNumber}`, userId }, tx as any);
     }
   }
 }

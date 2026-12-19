@@ -291,6 +291,7 @@ export class LogisticsService {
       }
       // HQ stock is kept without a franchise id, so goods sent to HQ must land there too.
       const scopeId = await FranchiseService.toInventoryScopeId(tx, transfer.toBranchId);
+      const receipts = new Map<string, { toItemId: string; quantity: number }>();
 
       for (const item of transfer.items) {
         // Find existing item in destination branch (by SKU, falling back to
@@ -329,10 +330,19 @@ export class LogisticsService {
           });
         }
 
-        await InventoryService.recordMovement(tx, {
-          itemId: destInv.id,
+        const receipt = receipts.get(item.inventoryItemId);
+        receipts.set(item.inventoryItemId, {
+          toItemId: destInv.id,
+          quantity: (receipt?.quantity || 0) + item.quantity,
+        });
+      }
+
+      for (const [fromItemId, receipt] of receipts) {
+        await InventoryService.receiveIssuedLots(tx, {
+          toItemId: receipt.toItemId,
+          fromItemId,
           type: 'TRANSFER_IN',
-          quantity: item.quantity,
+          quantity: receipt.quantity,
           referenceType: 'TRANSFER',
           referenceId: transfer.id,
           note: `Received from branch ${transfer.fromBranchId}`,
