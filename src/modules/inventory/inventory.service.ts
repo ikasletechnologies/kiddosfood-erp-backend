@@ -7,6 +7,7 @@ import { ItemCategory, StockMovementType, Prisma } from '@prisma/client';
 import { areUnitsEquivalent, normalizeUnit, convertUnit, areUnitsConvertible } from '../../lib/conversion';
 import { expiryCutoff, isLotExpired } from './lot-eligibility';
 import { PurchaseLotsService } from './purchase-lots.service';
+import { branchIdOf } from '../procurement/purchase-scope';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
 
@@ -377,10 +378,15 @@ export class InventoryService {
   }
 
   static async createItem(data: any) {
-    if (data.name && data.franchiseId) {
+    // HQ's own items are stored with franchiseId null, whichever id the caller
+    // sent, so the name check must look there. Finished goods are left out at
+    // HQ: their pack sizes share one name and are told apart by SKU.
+    const branchId = await branchIdOf(data.franchiseId);
+    const namesAreUnique = branchId || ['RAW_MATERIAL', 'PACKAGING'].includes(mapCategoryToDb(data.category));
+    if (data.name && namesAreUnique) {
       const existing = await prisma.inventoryItem.findFirst({
         where: {
-          franchiseId: data.franchiseId,
+          franchiseId: branchId,
           name: { equals: data.name, mode: 'insensitive' },
           vendorId: data.vendorId // Only block if the same name AND same vendor (or both manual)
         }

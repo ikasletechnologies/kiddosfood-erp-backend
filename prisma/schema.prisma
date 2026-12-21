@@ -2823,6 +2823,8 @@ model OnlineOrder {
   // The last status the store confirmed, and why the latest one is not sent.
   storeStatus    String?
   syncError      String?
+  // When HQ first saw the order on screen; null = still shown as new in the menu.
+  seenAt         DateTime?
   placedAt       DateTime
   packedAt       DateTime?
   shippedAt      DateTime?

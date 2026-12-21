@@ -16,7 +16,7 @@ console.log = () => {};
 process.env.STORE_LINK_SECRET = 'test-secret-that-is-long-enough-0123456789';
 
 let hq: any, bank: any, admin: any, erp: Server, store: Server, erpUrl = '';
-let heard: any[] = [], fixedItems: any[] = [];
+let heard: any[] = [], fixedItems: any[] = [], storeStats: any = {};
 let refuse: { status: number; message: string } | null = null;
 
 const listen = (server: Server) => new Promise<string>(done => server.listen(0, '127.0.0.1', () => done(`http://127.0.0.1:${(server.address() as AddressInfo).port}`)));
@@ -32,7 +32,7 @@ before(async () => {
       const ok = isFromStore(req.headers['x-kiddos-timestamp'], req.headers['x-kiddos-signature'], body);
       if (ok) heard.push(JSON.parse(body));
       res.writeHead(!ok ? 401 : refuse?.status || 200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(refuse ? { message: refuse.message } : { ok, unlinked: [], items: fixedItems }));
+      res.end(JSON.stringify(refuse ? { message: refuse.message } : { ok, unlinked: [], items: fixedItems, ...storeStats }));
     });
   });
   process.env.STORE_URL = await listen(store);
@@ -242,4 +242,37 @@ test('tax inside the price: lines always add up to the amount paid', () => {
     assert.equal(Math.round(total * 100), Math.round((149.49 - Math.min(discount, 149.49)) * 100));
     assert.ok(lines.every(l => l.discountAmount >= 0 && l.taxAmount >= 0));
   }
+});
+
+test('a new order is unseen until HQ has had it on screen', async () => {
+  const start = (await OnlineOrderService.unseen()).count;
+  const send = async () => (await post({ event: 'ORDER', order: webOrder([{ sku: 'X', quantity: 1, unitPrice: 10 }]) })).body.id as string;
+  const first = await send(), second = await send(), cancelled = await send();
+  await prisma.onlineOrder.update({ where: { id: cancelled }, data: { status: 'CANCELLED' } });
+  assert.equal((await OnlineOrderService.unseen()).count, start + 2);
+  assert.equal((await OnlineOrderService.markSeen([first])).count, start + 1);
+  const { seenAt } = await prisma.onlineOrder.findUniqueOrThrow({ where: { id: first } });
+  assert.ok(seenAt);
+  assert.equal((await OnlineOrderService.markSeen([first, second])).count, start);
+  assert.deepEqual((await prisma.onlineOrder.findUniqueOrThrow({ where: { id: first } })).seenAt, seenAt);
+  await assert.rejects(OnlineOrderService.markSeen('all'), /Invalid order list/);
+  assert.equal((await fetch(`${erpUrl}/api/online-orders/unseen`)).status, 401);
+});
+
+test('the website dashboard comes from the store without personal details, and says so when the store is down', async () => {
+  await assert.rejects(OnlineOrderService.websiteDashboard(), (e: any) => e.statusCode === 502 && /did not send/.test(e.message));
+  storeStats = {
+    stats: { totalOrders: 1 }, topProducts: [{ id: 'p', name: 'Ragi', totalSold: 2 }], ordersByStatus: [{ status: 'CONFIRMED', _count: { id: 1 } }],
+    recentOrders: [{ id: 'o', orderNumber: 'KF-1', status: 'CONFIRMED', paymentStatus: 'PAID', total: '230.50', createdAt: 'now', shippingAddress: { phone: '9' }, user: { name: 'Anu', email: 'a@example.com' } }],
+  };
+  try {
+    assert.deepEqual(await OnlineOrderService.websiteDashboard(), {
+      stats: { totalOrders: 1 }, topProducts: [{ id: 'p', name: 'Ragi', totalSold: 2 }], ordersByStatus: [{ status: 'CONFIRMED', count: 1 }],
+      recentOrders: [{ id: 'o', orderNumber: 'KF-1', status: 'CONFIRMED', paymentStatus: 'PAID', total: 230.5, createdAt: 'now', customerName: 'Anu' }],
+    });
+    assert.equal(heard.at(-1).event, 'DASHBOARD');
+  } finally { storeStats = {}; }
+  refuse = { status: 500, message: 'Store is down' };
+  await assert.rejects(OnlineOrderService.websiteDashboard(), (e: any) => e.statusCode === 502 && /Store is down/.test(e.message));
+  assert.equal((await fetch(`${erpUrl}/api/online-orders/dashboard`)).status, 401);
 });

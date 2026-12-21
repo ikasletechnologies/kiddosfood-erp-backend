@@ -1,6 +1,7 @@
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog } from '../../lib/audit-log';
+import SocketService from '../../lib/socket';
 import { FranchiseService } from '../franchise/franchise.service';
 import { FinanceService } from '../finance/finance.service';
 import { InventoryService } from '../inventory/inventory.service';
@@ -129,6 +130,12 @@ export class OnlineOrderService {
         await audit(tx, 'RECEIVED', created, undefined, { total: created.total, problem });
         return tx.onlineOrder.update({ where: { id: created.id }, data: { problem } });
       });
+      try {
+        SocketService.notify('new-website-order', null, { id: order.id, orderNumber: order.orderNumber, customerName: order.customerName, total: order.total });
+      } catch (error: any) {
+        // The order is saved; the menu still finds it on its next check.
+        console.error('[online-store] new order not announced:', error.message);
+      }
       return { order, created: true };
     } catch (error: any) {
       const winner = error?.code === 'P2002' ? await saved() : null;
@@ -185,6 +192,35 @@ export class OnlineOrderService {
       counts: { ...Object.fromEntries(groups.map(g => [g.status, g._count._all])), PROBLEM: problems },
       connected: storeConfigured(), lastStockSync, accounts: hq ? await hqBankAccounts(hq.id) : [],
     };
+  }
+
+  /** The website's own sales numbers, asked from it each time. Only what the screen shows is passed on. */
+  static async websiteDashboard() {
+    let reply: any;
+    try { reply = await callStore({ event: 'DASHBOARD' }); } catch (error: any) {
+      throw error instanceof StoreError ? new AppError(error.message, 502) : error;
+    }
+    if (!reply?.stats) throw new AppError('The website did not send its dashboard. Update the website server.', 502);
+    return {
+      stats: reply.stats,
+      recentOrders: (reply.recentOrders || []).map((o: any) => ({
+        id: o.id, orderNumber: o.orderNumber, status: o.status, paymentStatus: o.paymentStatus, total: Number(o.total), createdAt: o.createdAt, customerName: o.user?.name || 'Online customer',
+      })),
+      topProducts: (reply.topProducts || []).map((p: any) => ({ id: p.id, name: p.name || 'Item', totalSold: Number(p.totalSold) || 0 })),
+      ordersByStatus: (reply.ordersByStatus || []).map((s: any) => ({ status: s.status, count: Number(s._count?.id) || 0 })),
+    };
+  }
+
+  /** Orders HQ has not looked at yet. One cancelled before that needs no attention. */
+  static async unseen() {
+    return { count: await prisma.onlineOrder.count({ where: { seenAt: null, status: { not: 'CANCELLED' } } }) };
+  }
+
+  /** The orders that were on the screen; one that arrived meanwhile stays unseen. */
+  static async markSeen(ids: unknown) {
+    if (!Array.isArray(ids) || ids.length > 100 || ids.some(i => typeof i !== 'string')) throw bad('Invalid order list.');
+    await prisma.onlineOrder.updateMany({ where: { id: { in: ids }, seenAt: null }, data: { seenAt: new Date() } });
+    return this.unseen();
   }
 
   /** Looks for the products and stock again, after they were added. */
