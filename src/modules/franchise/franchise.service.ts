@@ -130,6 +130,7 @@ export class FranchiseService {
             contactNum: franchiseData.contactNum || '',
             status: franchiseData.status || 'ACTIVE',
             isHQ: franchiseData.isHQ ?? false,
+            isUpcountry: isBranch && franchiseData.isUpcountry === true,
             dashboardPassword: dashboardPasswordHash,
             ...kycColumns,
             ...(isBranch ? gst.data : {})
@@ -206,6 +207,7 @@ export class FranchiseService {
         creditLimit: true,
         walletBalance: true,
         isHQ: true,
+        isUpcountry: true,
         primaryWarehouseId: true,
         createdAt: true,
         updatedAt: true,
@@ -296,6 +298,7 @@ export class FranchiseService {
     };
     for(const key of ['aadhaarEncrypted','aadhaarLast4','panNumber','gstNumber','address','pincode']) if(input[key]!==undefined)data[key]=input[key];
     if (input.isHQ !== undefined) data.isHQ = input.isHQ;
+    if (input.isUpcountry !== undefined) data.isUpcountry = input.isUpcountry;
     if (input.primaryWarehouseId !== undefined) data.primaryWarehouseId = input.primaryWarehouseId;
 
     if (input.dashboardPassword) {

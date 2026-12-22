@@ -19,7 +19,7 @@ before(async () => {
   hq = await ensureHq();
   A = await createFranchise('M2');
   faA = await createUser('FRANCHISE_ADMIN', A.id);
-  customer = await prisma.customer.create({ data: { name: `Cust ${uid()}`, phone: `9${Math.floor(1e8 + Math.random() * 9e8)}`, franchiseId: A.id } });
+  customer = await prisma.customer.create({ data: { name: `Cust ${uid()}`, state: 'Tamil Nadu', phone: `9${Math.floor(1e8 + Math.random() * 9e8)}`, franchiseId: A.id } });
   srv = await startServer();
 });
 after(async () => { await srv?.close(); });

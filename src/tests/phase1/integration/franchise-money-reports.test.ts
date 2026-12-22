@@ -17,7 +17,7 @@ before(async () => {
   faA = await createUser('FRANCHISE_ADMIN', A.id);
   cash = await createAccount(A.id, 1000);
   bank = await createAccount(A.id, 500, 'BANK');
-  c = await prisma.customer.create({ data: { name: `Cust ${uid()}`, phone: `9${Math.floor(1e8 + Math.random() * 9e8)}`, franchiseId: A.id } });
+  c = await prisma.customer.create({ data: { name: `Cust ${uid()}`, state: 'Tamil Nadu', phone: `9${Math.floor(1e8 + Math.random() * 9e8)}`, franchiseId: A.id } });
   product = await prisma.product.create({ data: { name: `Pack ${uid()}`, sku: `FG-${uid().toUpperCase()}`, basePrice: 100, taxPercent: 5, productType: 'FINISHED_GOOD', category: 'FINISHED_GOOD' } });
   await prisma.inventoryItem.create({ data: { name: product.name, sku: product.sku, category: 'FINISHED_GOOD', currentStock: 0, unit: 'PC', customerPrice: 100, gstRate: 5, franchiseId: A.id } });
   srv = await startServer();

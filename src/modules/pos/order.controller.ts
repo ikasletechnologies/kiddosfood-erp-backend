@@ -100,6 +100,9 @@ export class OrderController {
         if (typeof value === 'string' && value.trim()) filters[key] = value.trim();
       }
       
+      // ?counter=true: bills made at Counter Billing only, not other sale invoices.
+      if (req.query.counter === 'true') filters.counterOnly = true;
+
       const orders = await POSService.getAllOrders(filters);
       res.json(orders);
     } catch (error: any) {

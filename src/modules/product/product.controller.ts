@@ -1,13 +1,21 @@
+import { GstDetailsService } from './gst-details.service';
 import { Request, Response } from 'express';
 import { ProductService, DuplicateProductError } from './product.service';
 import prisma from '../../lib/prisma';
+import { resolvePartyChannel } from '../../utils/selling-price.util';
 import { FranchiseService } from '../franchise/franchise.service';
 
 const COST_FIELDS = ['inventoryCostPrice', 'costPrice', 'purchasePrice', 'purchaseRate', 'standardCost', 'averageCost'];
 
-function withoutHqCosts(product: any, user: any, ownStock: boolean) {
+function withoutHqCosts(product: any, user: any, ownStock: boolean, upcountry = false) {
   if (user?.role === 'SUPER_ADMIN') return product;
   const visible = { ...product };
+  // A branch sees only the franchise price it buys at, and never HQ's White Label amount.
+  if (visible.sellingPrices) {
+    const { UPCOUNTRY_FRANCHISE, WHITE_LABEL: _hidden, ...prices } = visible.sellingPrices;
+    if (upcountry) { prices.FRANCHISE = UPCOUNTRY_FRANCHISE; visible.franchisePrice = UPCOUNTRY_FRANCHISE; }
+    visible.sellingPrices = prices;
+  }
   if (!ownStock) for (const field of COST_FIELDS) if (field in visible) visible[field] = 0;
   if (visible.recipe) visible.recipe = { id: visible.recipe.id, yieldQty: visible.recipe.yieldQty, yieldUnit: visible.recipe.yieldUnit };
   return visible;
@@ -75,7 +83,8 @@ export class ProductController {
       // A franchise orders from HQ's stock at its own price; what HQ paid, and
       // HQ's recipes, are not shown to it.
       const ownStock = user?.role === 'SUPER_ADMIN' || (franchiseId && franchiseId === user?.franchiseId);
-      res.json(products.map((p: any) => withoutHqCosts(p, user, Boolean(ownStock))));
+      const upcountry = user?.role !== 'SUPER_ADMIN' && (await resolvePartyChannel(prisma, 'FRANCHISE', user?.franchiseId)) === 'UPCOUNTRY_FRANCHISE';
+      res.json(products.map((p: any) => withoutHqCosts(p, user, Boolean(ownStock), upcountry)));
     } catch (error) {
       res.status(500).json({ error: (error as Error).message });
     }
@@ -112,6 +121,22 @@ export class ProductController {
       res.json(result);
     } catch (error: any) {
       res.status(500).json({ error: error.message });
+    }
+  }
+
+  static async getGstDetails(_req: Request, res: Response) {
+    try {
+      res.json(await GstDetailsService.list());
+    } catch (error: any) {
+      res.status(500).json({ error: error.message });
+    }
+  }
+
+  static async saveGstDetails(req: Request, res: Response) {
+    try {
+      res.json(await GstDetailsService.save(req.body?.rows, (req as any).user));
+    } catch (error: any) {
+      res.status(error.statusCode || 500).json({ error: error.message });
     }
   }
 

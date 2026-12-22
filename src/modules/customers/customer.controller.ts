@@ -1,8 +1,20 @@
 import { Request, Response } from 'express';
+import prisma from '../../lib/prisma';
 import { CustomerService } from './customer.service';
 import { CRMService } from '../crm/crm.service';
 import { IsolationUtil } from '../../utils/isolation.util';
 import { FranchiseService } from '../franchise/franchise.service';
+
+/**
+ * White Label selects the price HQ bills a customer at, so only a Super Admin
+ * sets it, and only on HQ's own customers. Returns the refusal, if any.
+ */
+async function whiteLabelError(user: any, franchiseId?: string | null): Promise<{ status: number; error: string } | null> {
+  if (user?.role !== 'SUPER_ADMIN') return { status: 403, error: 'Only a Super Admin can change the White Label setting' };
+  if (!franchiseId) return null;
+  const hq = await FranchiseService.getHqFranchiseOrNull();
+  return hq?.id === franchiseId ? null : { status: 400, error: 'White Label is only for HQ customers, not a branch customer' };
+}
 
 const DUPLICATE_PHONE = 'Another customer already uses this phone number or email.';
 
@@ -77,6 +89,12 @@ export class CustomerController {
       // FRANCHISE_ADMIN is always forced to their own franchise, ignoring the body.
       data.franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
 
+      if (req.body.isWhiteLabel === true) {
+        const refused = await whiteLabelError(user, data.franchiseId);
+        if (refused) return res.status(refused.status).json({ error: refused.error });
+        data.isWhiteLabel = true;
+      }
+
       const customer = await CustomerService.create(data);
       res.status(201).json(customer);
     } catch (error: any) {
@@ -105,6 +123,16 @@ export class CustomerController {
       if (req.body.openingBalanceType !== undefined) data.openingBalanceType = req.body.openingBalanceType || null;
       if (req.body.asOfDate !== undefined) data.asOfDate = req.body.asOfDate || null;
       if (req.body.creditLimit !== undefined) data.creditLimit = req.body.creditLimit === null ? null : Number(req.body.creditLimit);
+
+      if (req.body.isWhiteLabel !== undefined) {
+        const isWhiteLabel = req.body.isWhiteLabel === true;
+        const current = await prisma.customer.findUnique({ where: { id: req.params.id }, select: { isWhiteLabel: true, franchiseId: true } });
+        if (current && current.isWhiteLabel !== isWhiteLabel) {
+          const refused = await whiteLabelError(user, isWhiteLabel ? current.franchiseId : null);
+          if (refused) return res.status(refused.status).json({ error: refused.error });
+          data.isWhiteLabel = isWhiteLabel;
+        }
+      }
 
       const customer = await CustomerService.update(req.params.id, data, ownFranchiseId);
       res.json(customer);

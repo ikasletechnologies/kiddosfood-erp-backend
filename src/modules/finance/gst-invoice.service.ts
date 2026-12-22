@@ -1,5 +1,5 @@
 import prisma from '../../lib/prisma';
-import { getStateFromGstin, isInterState as computeIsInterState, resolveSellerState } from '../../utils/gst-tax.util';
+import { isInterState as computeIsInterState, resolvePlaceOfSupply, resolveSellerState } from '../../utils/gst-tax.util';
 import { ActingUser, assertCanActOnFranchise } from '../../utils/ownership.util';
 
 interface GSTBreakdown {
@@ -49,15 +49,10 @@ export class GSTInvoiceService {
     if (order.status === 'CANCELLED') throw new Error('Cannot generate invoice for a cancelled franchise order');
 
     // HQ is the seller on every franchise-order invoice; the destination
-    // franchise is the buyer. Derive inter-state from their real locations
-    // when both are known, falling back to the caller-supplied query param
+    // franchise is the buyer. Derive inter-state from the place of supply
+    // when both states are known, falling back to the caller-supplied query param
     // only when HQ's own location isn't configured yet.
     const hqLocation = await resolveSellerState(null);
-    const buyerState = getStateFromGstin(order.franchise.gstNumber) || order.franchise.location;
-    const resolvedInterState = (hqLocation && buyerState)
-      ? computeIsInterState(buyerState, hqLocation)
-      : isInterState;
-
     // Once HQ has billed the order, that tax invoice is the document: its
     // number, date, lines and total. A second, made-up number for the same
     // supply would not match HQ's books or GST returns.
@@ -71,6 +66,11 @@ export class GSTInvoiceService {
       orderBy: { createdAt: 'desc' },
       include: { invoice: true, orderItems: { include: { product: true } } },
     });
+
+    const buyerState = await resolvePlaceOfSupply(prisma, billed?.stateOfSupply, { partyType: 'FRANCHISE', partyId: order.franchiseId });
+    const resolvedInterState = (hqLocation && buyerState)
+      ? computeIsInterState(buyerState, hqLocation)
+      : isInterState;
 
     const lineItems = billed ? billed.orderItems.map(item => {
       const taxable = item.quantity * item.price * (1 - item.discountPct / 100);

@@ -244,7 +244,7 @@ export class ProductPricingService {
 
     const entered = Object.fromEntries(PRICING_FIELDS.filter(t => input[t.key] !== undefined).map(t => [t.key, input[t.key]]));
     if (!PRICING_FIELDS.some(t => input[t.key] !== undefined) && input.taxPercent === undefined) throw new LotPricingError('No pricing changes supplied.', 'INVALID_PRICE');
-    if (input.taxPercent !== undefined && ![5, 12, 18, 28].includes(Number(input.taxPercent))) throw new LotPricingError('Choose a valid GST rate.', 'INVALID_TAX');
+    if (input.taxPercent !== undefined && ![0, 5, 12, 18, 28, 40].includes(Number(input.taxPercent))) throw new LotPricingError('Choose a valid GST rate.', 'INVALID_TAX');
 
     return prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "InventoryItem" WHERE id = ${id} FOR UPDATE`;

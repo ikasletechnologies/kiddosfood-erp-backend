@@ -33,11 +33,11 @@ const get = (path: string, user: any) => call(srv.base, 'GET', path, tokenFor(us
 const statuses = (rs: { status: number }[]) => rs.map(r => r.status).sort();
 
 const orderBody = (key?: string) => ({ orderType: 'REQUEST', items: [{ productId: product.id, quantity: 2 }], idempotencyKey: key });
-const invoiceBody = (extra: any = {}) => ({ franchiseId: hq.id, partyType: 'CUSTOMER', customerName: `Walk-in ${uid()}`, pendingAllocationConfirmed: true, items: [{ productId: product.id, productName: product.name, quantity: 1, unit: 'PC' }], ...extra });
+const invoiceBody = (extra: any = {}) => ({ franchiseId: hq.id, partyType: 'CUSTOMER', stateOfSupply: 'Tamil Nadu', customerName: `Walk-in ${uid()}`, pendingAllocationConfirmed: true, items: [{ productId: product.id, productName: product.name, quantity: 1, unit: 'PC' }], ...extra });
 const franchiseInvoiceBody = (order: any, extra: any = {}) => invoiceBody({ partyType: 'FRANCHISE', partyId: order.franchiseId, sourceFranchiseOrderId: order.id, ...extra });
 const newOrder = async (user = faA) => { const r = await post('/api/franchise-orders', user, orderBody()); assert.equal(r.status, 201, JSON.stringify(r.body)); return r.body; };
 const makeChallan = (data: any = {}) => prisma.deliveryChallan.create({
-  data: { challanNumber: `DC-T-${uid()}`, status: 'CLOSED', sourceFranchiseId: null, subTotal: 100, taxAmount: 5, totalAmount: 105, ...data,
+  data: { challanNumber: `DC-T-${uid()}`, status: 'CLOSED', stateOfSupply: 'Tamil Nadu', sourceFranchiseId: null, subTotal: 100, taxAmount: 5, totalAmount: 105, ...data,
     items: { create: [{ productId: product.id, productName: product.name, quantity: 1, unit: 'PC', rate: 100, taxPercent: 5, taxAmount: 5, totalAmount: 105 }] } } as any
 });
 

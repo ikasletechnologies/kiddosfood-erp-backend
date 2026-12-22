@@ -337,7 +337,7 @@ export class ProductService {
         // Only Packaging creates a Pricing Pending variant; everything else defaults to PRICED.
         ...(data.pricingStatus && { pricingStatus: data.pricingStatus }),
         category: data.category,
-        taxPercent: data.taxPercent || 5,
+        taxPercent: data.taxPercent ?? 5,
         isActive: true,
         emoji: data.emoji,
         isVeg: data.isVeg ?? true,
@@ -602,7 +602,7 @@ export class ProductService {
             unit: 'KG',
             minimumStock: 5,
             franchiseId,
-            gstRate: p.taxPercent || 5,
+            gstRate: p.taxPercent ?? 5,
           }
         });
       }
@@ -617,7 +617,7 @@ export class ProductService {
         unit: bulkItem.unit,
         currentStock: bulkItem.currentStock,
         price: bulkItem.costPrice || 0,
-        gstRate: bulkItem.gstRate || p.taxPercent || 5,
+        gstRate: bulkItem.gstRate ?? p.taxPercent ?? 5,
         compatibleUnits: ['KG', 'G', 'L', 'ML', 'PCS'],
         variants: family.variants
       });

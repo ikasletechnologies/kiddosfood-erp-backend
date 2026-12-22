@@ -70,7 +70,10 @@ export class SettingsService {
       await this.setSetting('COMPANY_PROFILE', JSON.stringify(profile), 'GENERAL', 'Enterprise Company Identity Data');
     }
 
-    return profile;
+    // Saved profiles carry either key of each pair; documents may read either one.
+    const name = profile.name || profile.companyName || profile.legalName || '';
+    const gstin = profile.gstin || profile.gstNumber || '';
+    return { ...profile, name, companyName: name, gstin, gstNumber: gstin };
   }
 
   /**
@@ -79,9 +82,7 @@ export class SettingsService {
    */
   static async getSellerProfile(franchiseId?: string | null) {
     const profile = await this.getCompanyProfile();
-    const gstin = profile.gstin || profile.gstNumber || '';
-    const name = profile.name || profile.companyName || profile.legalName || '';
-    const hq = { ...profile, name, companyName: profile.companyName || name, gstin, gstNumber: gstin, isBranch: false };
+    const hq = { ...profile, isBranch: false };
     if (!franchiseId) return hq;
     const branch = await prisma.franchise.findUnique({ where: { id: franchiseId } });
     if (!branch || branch.isHQ) return hq;
@@ -106,8 +107,12 @@ export class SettingsService {
    * Update core company profile
    */
   static async updateCompanyProfile(data: any) {
-    // The settings screen edits `gstin`; `gstNumber` is the older key for the same value.
-    const value = JSON.stringify(data && data.gstin ? { ...data, gstNumber: data.gstin } : data);
+    // Details the screen does not send are kept. It edits `name` and `gstin`;
+    // `companyName` and `gstNumber` are the older keys for the same values.
+    const current = await this.getCompanyProfile();
+    const name = data?.name || data?.companyName || current.name;
+    const gstin = data?.gstin || data?.gstNumber || current.gstin;
+    const value = JSON.stringify({ ...current, ...data, name, companyName: name, gstin, gstNumber: gstin });
     const setting = await this.setSetting('COMPANY_PROFILE', value, 'GENERAL', 'Enterprise Company Identity Data');
     try {
       return JSON.parse(setting.value);

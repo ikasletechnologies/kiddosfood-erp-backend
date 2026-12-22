@@ -32,7 +32,9 @@ export const PARTY_TYPES: PartyType[] = ['CUSTOMER', 'DEALER', 'FRANCHISE', 'VEN
 type Orientation = 'RECEIVABLE' | 'PAYABLE';
 const orientationOf = (t: PartyType): Orientation => (t === 'VENDOR' ? 'PAYABLE' : 'RECEIVABLE');
 
-interface Party { id: string; partyType: PartyType; name: string; phone: string | null; email?: string | null; gstNumber?: string | null; address?: string | null }
+/** Price mark shown beside the party type; the ledger itself follows partyType. */
+type PartyMark = 'UPCOUNTRY_FRANCHISE' | 'WHITE_LABEL' | null;
+interface Party { id: string; partyType: PartyType; partyMark?: PartyMark; name: string; phone: string | null; email?: string | null; gstNumber?: string | null; address?: string | null }
 
 interface Entry {
   partyType: PartyType;
@@ -67,15 +69,15 @@ export class PartyLedgerService {
   static async listParties(restrictToFranchiseId?: string | null): Promise<Party[]> {
     const own = restrictToFranchiseId || null;
     const [customers, dealers, franchises, vendors] = await Promise.all([
-      prisma.customer.findMany({ where: own ? { franchiseId: own } : {}, select: { id: true, name: true, phone: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
+      prisma.customer.findMany({ where: own ? { franchiseId: own } : {}, select: { id: true, isWhiteLabel: true, name: true, phone: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
       prisma.dealer.findMany({ where: own ? { franchiseId: own } : {}, select: { id: true, name: true, phone: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
       // HQ is the company itself, not a party.
-      prisma.franchise.findMany({ where: { isHQ: false, ...(own ? { id: own } : {}) }, select: { id: true, name: true, contactNum: true, location: true }, orderBy: { name: 'asc' } }),
+      prisma.franchise.findMany({ where: { isHQ: false, ...(own ? { id: own } : {}) }, select: { id: true, isUpcountry: true, name: true, contactNum: true, location: true }, orderBy: { name: 'asc' } }),
       prisma.vendor.findMany({ where: own ? { franchiseId: own } : {}, select: { id: true, name: true, contact: true, email: true, gstNumber: true, address: true }, orderBy: { name: 'asc' } }),
     ]);
     return [
-      ...franchises.map((f: any) => ({ id: f.id, partyType: 'FRANCHISE' as const, name: f.name, phone: f.contactNum ?? null, email: null, gstNumber: null, address: f.location ?? null })),
-      ...customers.map((c) => ({ id: c.id, partyType: 'CUSTOMER' as const, name: c.name, phone: c.phone, email: c.email, gstNumber: c.gstNumber, address: c.address })),
+      ...franchises.map((f: any) => ({ id: f.id, partyType: 'FRANCHISE' as const, partyMark: f.isUpcountry ? 'UPCOUNTRY_FRANCHISE' as const : null, name: f.name, phone: f.contactNum ?? null, email: null, gstNumber: null, address: f.location ?? null })),
+      ...customers.map((c) => ({ id: c.id, partyType: 'CUSTOMER' as const, partyMark: c.isWhiteLabel ? 'WHITE_LABEL' as const : null, name: c.name, phone: c.phone, email: c.email, gstNumber: c.gstNumber, address: c.address })),
       ...dealers.map((d) => ({ id: d.id, partyType: 'DEALER' as const, name: d.name, phone: d.phone, email: d.email, gstNumber: d.gstNumber, address: d.address })),
       ...vendors.map((v: any) => ({ id: v.id, partyType: 'VENDOR' as const, name: v.name, phone: v.contact ?? null, email: v.email ?? null, gstNumber: v.gstNumber ?? null, address: v.address ?? null })),
     ];
@@ -133,6 +135,7 @@ export class PartyLedgerService {
         partyId: party.id,
         partyName: party.name,
         partyType: party.partyType,
+        partyMark: party.partyMark ?? null,
         txnType: e.txnType,
         particular: e.particular,
         voucherNo: e.voucherNo,
@@ -150,7 +153,7 @@ export class PartyLedgerService {
       .map((p) => {
         const s = state.get(keyOf(p.partyType, p.id)) || { opening: 0, debit: 0, credit: 0, balance: 0, rows: 0 };
         return {
-          partyId: p.id, partyName: p.name, partyType: p.partyType, orientation: orientationOf(p.partyType),
+          partyId: p.id, partyName: p.name, partyType: p.partyType, partyMark: p.partyMark ?? null, orientation: orientationOf(p.partyType),
           openingBalance: s.opening, totalDebit: s.debit, totalCredit: s.credit, closingBalance: s.balance,
           closingLabel: this.balanceLabel(p.partyType, s.balance), position: this.position(p.partyType, s.balance), transactions: s.rows,
         };
@@ -169,7 +172,7 @@ export class PartyLedgerService {
     // Newest first for multi-party views is handled by the client; keep chronological here.
     const MAX_ROWS = 5000;
     return {
-      parties: allParties.map((p) => ({ id: p.id, name: p.name, partyType: p.partyType, phone: p.phone })),
+      parties: allParties.map((p) => ({ id: p.id, name: p.name, partyType: p.partyType, partyMark: p.partyMark ?? null, phone: p.phone })),
       scope: { partyType: typeFilter || 'ALL', partyId: single?.id || null },
       period: { start: q.start?.toISOString() || null, end: q.end?.toISOString() || null },
       party: single ? { ...single, orientation: orientationOf(single.partyType) } : null,

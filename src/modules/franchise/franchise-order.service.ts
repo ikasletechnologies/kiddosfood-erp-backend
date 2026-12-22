@@ -1,5 +1,5 @@
 import { resolveSkuPriceMaster } from '../../utils/sku-pricing';
-import { resolveSellingPrice } from '../../utils/selling-price.util';
+import { resolveSellingPrice, resolvePartyChannel, assertChannelPrice } from '../../utils/selling-price.util';
 import { assertBillablePrice } from '../../utils/selling-price.util';
 import prisma from '../../lib/prisma';
 import { FranchiseOrderStatus, FranchiseOrderType, FranchiseOrderFulfillment, PaymentType, ProductType, LedgerType, FranchiseLedgerRefType } from '@prisma/client';
@@ -434,6 +434,7 @@ export class FranchiseOrderService {
         productType: ProductType;
       }> = [];
       let lineTax = 0;
+      const priceChannel = await resolvePartyChannel(tx, 'FRANCHISE', data.franchiseId);
 
       for (const reqItem of data.items) {
         const product = products.find(p => p.id === reqItem.productId)!;
@@ -465,7 +466,8 @@ export class FranchiseOrderService {
         // MADE_TO_ORDER products, and any item on a REQUEST order → allowed without stock check
 
         const priceMaster = product.sku ? await resolveSkuPriceMaster(tx, product.sku) : null;
-        const unitPrice = resolveSellingPrice('FRANCHISE', priceMaster, product) ?? 0;
+        const unitPrice = resolveSellingPrice(priceChannel, priceMaster, product) ?? 0;
+        assertChannelPrice(priceChannel, unitPrice, product.name);
         assertBillablePrice(product, unitPrice);
         const totalAmount = unitPrice * reqItem.quantity;
         orderItems.push({

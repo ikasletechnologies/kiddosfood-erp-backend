@@ -7,11 +7,12 @@ import { nextFreeNumber } from '../../utils/free-number.util';
 import { FranchiseService } from '../franchise/franchise.service';
 import { businessDayRangeFilter, resolveDatePreset } from '../../utils/business-date.util';
 import { SalesProfitabilityService } from './sales-profitability.service';
-import { assertBillablePrice } from '../../utils/selling-price.util';
+import { assertBillablePrice, resolvePartyChannel, assertChannelPrice, resolveSellingPrice, type SellingChannel } from '../../utils/selling-price.util';
 import { LotPricingService, scopeWhere } from './lot-pricing.service';
 import { RETURNED_ON_CHALLAN, baseUnitFactor, challanIssueRefs, challanReturnedQty, dispatchedQty, invoiceIssueRefs, salesReturnedQty, StockRef } from './stock-issue.util';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
+import { requirePlaceOfSupply, resolvePlaceOfSupply } from '../../utils/gst-tax.util';
 
 // Atomic, collision-safe document numbering. A raw `.count()`-based scheme
 // (the old approach here) lets two concurrent requests read the same N
@@ -169,7 +170,7 @@ async function resolveItemChannelPricing(
   productId: string | undefined,
   productName: string | undefined,
   scopeFranchiseId: string | null,
-  partyType: 'CUSTOMER' | 'DEALER' | 'FRANCHISE'
+  channel: SellingChannel
 ): Promise<{ rate: number; taxPercent: number; discountType: string; discountValue: number; product: { name: string; pricingStatus: string } | null } | null> {
   if (!productId) return null;
 
@@ -195,14 +196,10 @@ async function resolveItemChannelPricing(
   const sku = product?.sku || inv?.sku;
   const priceMaster = sku ? await resolveSkuPriceMaster(tx, sku) : null;
   const prices = priceMaster || inv;
-  const channelPrice =
-    partyType === 'DEALER' ? prices?.dealerPrice :
-    partyType === 'FRANCHISE' ? prices?.franchisePrice :
-    prices?.customerPrice;
-  const rate = channelPrice && channelPrice > 0 ? channelPrice : (prices?.basePrice || product?.basePrice || 0);
+  const rate = resolveSellingPrice(channel, prices, product) ?? 0;
   const taxPercent = inv?.gstRate ?? product?.taxPercent ?? 5;
   const discountType = inv?.discountType || product?.discountType || 'PERCENT';
-  const discountValue = partyType === 'CUSTOMER' ? Number(inv?.discountValue ?? product?.discountValue ?? 0) : 0;
+  const discountValue = channel === 'CUSTOMER' ? Number(inv?.discountValue ?? product?.discountValue ?? 0) : 0;
 
   return { rate, taxPercent, discountType, discountValue, product: product ? { name: product.name, pricingStatus: product.pricingStatus } : null };
 }
@@ -285,7 +282,7 @@ export async function applyAuthoritativePricing<T extends {
   tx: any,
   items: T[],
   scopeFranchiseId: string | null,
-  partyType: 'CUSTOMER' | 'DEALER' | 'FRANCHISE',
+  channel: SellingChannel,
   // Delivery Challan is a logistics/dispatch document with no discount
   // concept at all (DeliveryChallanItem has no discount column) — the
   // Customer Retail Discount must not be invented there. Every other
@@ -305,13 +302,16 @@ export async function applyAuthoritativePricing<T extends {
     referenceOnly: lotOptions.referenceOnly,
   });
   return Promise.all(lotChecked.map(async (item) => {
-    const resolved = await resolveItemChannelPricing(tx, item.productId, item.productName, scopeFranchiseId, partyType);
+    const resolved = await resolveItemChannelPricing(tx, item.productId, item.productName, scopeFranchiseId, channel);
     if (!resolved) return item;
     const rate = resolved.rate;
     const taxPercent = resolved.taxPercent;
     // Priced documents never bill a Pricing Pending product at ₹0 (a
     // Delivery Challan — applyDiscount=false — carries no price and is exempt).
-    if (applyDiscount) assertBillablePrice(resolved.product, resolved.rate);
+    if (applyDiscount) {
+      assertChannelPrice(channel, resolved.rate, resolved.product?.name || item.productName);
+      assertBillablePrice(resolved.product, resolved.rate);
+    }
     if (!applyDiscount) return { ...item, rate, taxPercent };
 
     const hasExplicitDiscount =
@@ -506,7 +506,7 @@ export class SalesService {
     // Quotation has no franchise scope of its own (it's an HQ-level
     // document — franchise scoping only enters at Delivery Challan), so
     // channel prices resolve against HQ-scoped InventoryItems.
-    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), partyType);
+    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), await resolvePartyChannel(prisma, partyType, data.partyId || data.customerId));
     const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(pricedItems, discount);
     const roundOff = data.roundOffAmount || 0;
     // The `customer` relation/customerId only ever means a real Customer
@@ -525,7 +525,7 @@ export class SalesService {
         customerPhone: data.customerPhone,
         customerEmail: data.customerEmail,
         validUntil: data.validUntil ? new Date(data.validUntil) : undefined,
-        stateOfSupply: data.stateOfSupply || undefined,
+        stateOfSupply: await resolvePlaceOfSupply(tx, data.stateOfSupply, { partyType, partyId: data.partyId, customerId: data.customerId }),
         status: (data.status as any) || undefined,
         subTotal,
         taxAmount,
@@ -616,7 +616,9 @@ export class SalesService {
       status: data.status as any,
       notes: data.notes,
       termsConditions: data.termsConditions,
-      stateOfSupply: data.stateOfSupply !== undefined ? (data.stateOfSupply || null) : undefined,
+      stateOfSupply: data.stateOfSupply !== undefined
+        ? await resolvePlaceOfSupply(prisma, data.stateOfSupply, { partyType: partyType || existingForGuard.partyType, partyId: data.partyId ?? existingForGuard.partyId, customerId: customerId ?? existingForGuard.customerId })
+        : undefined,
       validUntil: data.validUntil ? new Date(data.validUntil) : undefined,
       quotationNumber: data.quotationNumber,
       trackingNumber: data.trackingNumber,
@@ -908,7 +910,7 @@ export class SalesService {
             totalAmount: quotation.totalAmount,
             paymentStatus: 'UNPAID',
             paymentType: payload?.paymentType || 'CASH',
-            stateOfSupply: quotation.stateOfSupply,
+            stateOfSupply: await requirePlaceOfSupply(tx, quotation.stateOfSupply, quotation),
             // Set by issueInvoiceStock below once the stock is really issued.
             inventory_deducted: false,
             sourceQuotationId: quotation.id,
@@ -1130,7 +1132,7 @@ export class SalesService {
             totalAmount: salesOrder.totalAmount,
             paymentStatus: 'UNPAID',
             paymentType: payload?.paymentType || 'CASH',
-            stateOfSupply: salesOrder.stateOfSupply,
+            stateOfSupply: await requirePlaceOfSupply(tx, salesOrder.stateOfSupply, salesOrder),
             // Set by issueInvoiceStock below once the stock is really issued
             // (this used to be hard-coded true with no stock movement at all).
             inventory_deducted: false,
@@ -1328,7 +1330,7 @@ export class SalesService {
                 basePrice: (channelBasePrice && channelBasePrice > 0) ? channelBasePrice : (invItem.basePrice || 0),
                 productType: 'FINISHED_GOOD',
                 category: invItem.category,
-                taxPercent: invItem.gstRate || 5,
+                taxPercent: invItem.gstRate ?? 5,
                 hsnCode: invItem.hsnCode,
                 isActive: true,
                 isVeg: true,
@@ -1348,7 +1350,7 @@ export class SalesService {
           customerId: proforma.customerId,
           customerName: proforma.customerName,
           franchiseId,
-          stateOfSupply: proforma.stateOfSupply || undefined,
+          stateOfSupply: await requirePlaceOfSupply(tx, proforma.stateOfSupply, proforma),
           orderType: 'TAX_INVOICE',
           status: 'PENDING',
           paymentStatus: 'UNPAID',
@@ -1505,7 +1507,7 @@ export class SalesService {
     const partyType = data.partyType || 'CUSTOMER';
     // ProformaInvoice, like Quotation, has no franchise scope of its own —
     // resolve against HQ-scoped InventoryItems.
-    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), partyType);
+    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), await resolvePartyChannel(prisma, partyType, data.partyId || data.customerId));
     const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(pricedItems, discount);
     const roundOff = resolveDocumentRoundOff(data.roundOffAmount, totalAmount);
     const customerId = partyType === 'CUSTOMER' ? data.customerId : undefined;
@@ -1519,7 +1521,7 @@ export class SalesService {
         customerId,
         customerName,
         customerPhone: data.customerPhone,
-        stateOfSupply: data.stateOfSupply || undefined,
+        stateOfSupply: await resolvePlaceOfSupply(tx, data.stateOfSupply, { partyType, partyId: data.partyId, customerId: data.customerId }),
         status: data.status || 'DRAFT',
         subTotal,
         taxAmount,
@@ -1622,7 +1624,7 @@ export class SalesService {
           discountAmount: totalDiscount,
           totalAmount: Math.max(0, Math.round((totalAmount + roundOff) * 100) / 100),
           paymentTerms: data.paymentTerms !== undefined ? data.paymentTerms : existing.paymentTerms,
-          stateOfSupply: data.stateOfSupply !== undefined ? (data.stateOfSupply || null) : (existing as any).stateOfSupply,
+          stateOfSupply: await resolvePlaceOfSupply(tx, data.stateOfSupply ?? existing.stateOfSupply, { partyType, partyId: data.partyId ?? existing.partyId, customerId }),
           notes: data.notes !== undefined ? data.notes : existing.notes,
           items: {
             create: computed.map((item) => ({
@@ -1922,7 +1924,7 @@ export class SalesService {
     } else if (partyType === 'FRANCHISE' && partyId) {
       if (!(await prisma.franchise.count({ where: { id: partyId } }))) throw new Error('Selected franchise not found.');
     }
-    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), partyType, true, { checkStock: true });
+    const pricedItems = await applyAuthoritativePricing(prisma, data.items, await sellerScope(data.sellerFranchiseId), await resolvePartyChannel(prisma, partyType, partyType === 'CUSTOMER' ? data.customerId : partyId), true, { checkStock: true });
     const { computed, subTotal, taxAmount, totalDiscount, totalAmount } = calculateTotals(pricedItems, discount);
     // Estimated cost/profit frozen with the order (server-calculated, never
     // from the client; an estimate until stock is issued on fulfilment).
@@ -1938,7 +1940,7 @@ export class SalesService {
         customerId: partyType === 'CUSTOMER' ? data.customerId : undefined,
         customerName: data.customerName,
         customerPhone: data.customerPhone,
-        stateOfSupply: data.stateOfSupply || undefined,
+        stateOfSupply: await resolvePlaceOfSupply(tx, data.stateOfSupply, { partyType, partyId: data.partyId, customerId: data.customerId }),
         subTotal,
         taxAmount,
         // calculateTotals has already taken the discount off, once.
@@ -2057,8 +2059,13 @@ export class SalesService {
       // Lock the row so two concurrent requests (e.g. a double-clicked
       // Confirm) serialize here and the second sees the first's status.
       await tx.$queryRaw`SELECT id FROM "SalesOrder" WHERE id = ${id} FOR UPDATE`;
-      const current = await tx.salesOrder.findUnique({ where: { id }, select: { status: true } });
+      const current = await tx.salesOrder.findUnique({ where: { id }, select: { status: true, partyType: true, partyId: true, customerId: true } });
       if (!current) throw new SalesWorkflowError('Sales Order not found.');
+      if ('stateOfSupply' in cleanSafeData) {
+        updateData.stateOfSupply = await resolvePlaceOfSupply(tx, cleanSafeData.stateOfSupply, {
+          partyType: cleanSafeData.partyType ?? current.partyType, partyId: cleanSafeData.partyId ?? current.partyId, customerId: cleanSafeData.customerId ?? current.customerId,
+        });
+      }
 
       if (SALES_ORDER_LOCKED_STATUSES.includes(current.status)) {
         throw new SalesWorkflowError(`A ${current.status} Sales Order cannot be modified.`);
@@ -3902,7 +3909,7 @@ export class SalesService {
       partyType,
       party,
       partyName: order.customerName || party?.name || null,
-      stateOfSupply: order.stateOfSupply || party?.state || null,
+      stateOfSupply: await resolvePlaceOfSupply(prisma, order.stateOfSupply, order),
       items,
       fullyDispatched: items.length > 0 && items.every(i => i.remainingQty <= 0),
     };
@@ -3987,7 +3994,7 @@ export class SalesService {
       prisma,
       data.items.map((i) => ({ ...i, rate: i.rate || 0, taxPercent: i.taxPercent || 0 })),
       dcScopeFranchiseId,
-      dcPartyType,
+      await resolvePartyChannel(prisma, dcPartyType, data.dealerId || data.franchiseId || data.customerId),
       false, // Delivery Challan has no discount concept — see applyAuthoritativePricing
       { referenceOnly: true } // its lot is traceability only, never a separate price
     );
@@ -4012,7 +4019,7 @@ export class SalesService {
             dueDate: data.dueDate ? new Date(data.dueDate) : null,
             vehicleNo: data.vehicleNo || null,
             driverName: data.driverName || null,
-            stateOfSupply: data.stateOfSupply || null,
+            stateOfSupply: await resolvePlaceOfSupply(tx, data.stateOfSupply, { partyType: dcPartyType, partyId: data.dealerId || data.franchiseId, customerId: data.customerId }),
             notes: data.notes || null,
             termsConditions: data.termsConditions || null,
             subTotal,
@@ -4085,8 +4092,14 @@ export class SalesService {
     // Replacement items are priced up front with the same rules as create —
     // applied only while the challan is still a DRAFT (after dispatch, stock
     // may already be committed against the original lines).
-    const pre = await prisma.deliveryChallan.findUnique({ where: { id }, select: { status: true, dealerId: true, franchiseId: true, sourceFranchiseId: true, sourceInvoiceId: true } });
+    const pre = await prisma.deliveryChallan.findUnique({ where: { id }, select: { status: true, customerId: true, dealerId: true, franchiseId: true, sourceFranchiseId: true, sourceInvoiceId: true } });
     if (!pre) throw new Error('Delivery challan not found');
+    if ('stateOfSupply' in header) {
+      const to = { ...pre, ...header };
+      header.stateOfSupply = await resolvePlaceOfSupply(prisma, header.stateOfSupply, {
+        partyType: to.dealerId ? 'DEALER' : to.franchiseId ? 'FRANCHISE' : 'CUSTOMER', partyId: to.dealerId || to.franchiseId, customerId: to.customerId,
+      });
+    }
     let priced: ReturnType<typeof calculateTotals> | null = null;
     if (wantsItems && pre.status === 'DRAFT') {
       const dealerId = 'dealerId' in header ? header.dealerId : pre.dealerId;
@@ -4097,7 +4110,7 @@ export class SalesService {
         prisma,
         data.items.map((i: any) => ({ ...i, rate: i.rate || 0, taxPercent: i.taxPercent || 0 })),
         scope,
-        partyType,
+        await resolvePartyChannel(prisma, partyType, dealerId || franchiseId || ('customerId' in header ? header.customerId : pre.customerId)),
         false,
         { referenceOnly: true }
       );
@@ -4959,7 +4972,9 @@ export class SalesService {
           totalAmount,
           paymentStatus: 'UNPAID',
           paymentType: 'CASH',
-          stateOfSupply: challan.stateOfSupply,
+          stateOfSupply: await requirePlaceOfSupply(tx, challan.stateOfSupply, {
+            partyType: challan.dealerId ? 'DEALER' : challan.franchiseId ? 'FRANCHISE' : 'CUSTOMER', partyId: challan.dealerId || challan.franchiseId, customerId: challan.customerId,
+          }),
           inventory_deducted: true,
           orderItems: {
             create: orderItemsData

@@ -5,7 +5,7 @@ import { INDIAN_GST_STATE_MAP, normalizeState } from '../../utils/gst-tax.util';
 import { toUqc } from './ewaybill.constants';
 
 const round = (n: number) => Math.round(n * 100) / 100;
-const code = (state?: string | null) => Object.entries(INDIAN_GST_STATE_MAP).find(([k,v]) => k !== '28' && normalizeState(v) === normalizeState(state))?.[0];
+const code = (state?: string | null) => Object.entries(INDIAN_GST_STATE_MAP).find(([k,v]) => k !== '28' && k !== '25' && normalizeState(v) === normalizeState(state))?.[0];
 const gstState = (gst?: string) => gst && INDIAN_GST_STATE_MAP[gst.slice(0,2)] ? Number(gst.slice(0,2)) : null;
 export class InvoiceEwbSource {
   static async resolve(user: TokenPayload, id: string, db: any = prisma, requireEligible = true) {

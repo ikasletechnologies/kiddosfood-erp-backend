@@ -21,6 +21,9 @@ export const PO_CANCELLABLE_STATUSES: string[] = ['DRAFT', 'PENDING_APPROVAL', '
 /** Open statuses in which an advance may still be paid against a PO (audit H-04). */
 export const PO_ADVANCE_STATUSES: string[] = ['DRAFT', 'PENDING_APPROVAL', 'APPROVED', 'ORDERED', 'SENT', 'PARTIALLY_RECEIVED'];
 
+/** A completed GRN that brought in a material, and the PO it was received against. */
+interface MaterialSupply { poId: string; poNumber: string | null; grnId: string; grnNumber: string | null; date: Date }
+
 export class ProcurementService {
   /**
    * Create a new vendor/supplier
@@ -157,6 +160,7 @@ export class ProcurementService {
     gstAmount: number;
     totalAmount: number;
     lastUpdated: Date;
+    supplies: MaterialSupply[];
   }> {
     const map = new Map<string, {
       material: any;
@@ -165,6 +169,7 @@ export class ProcurementService {
       gstAmount: number;
       totalAmount: number;
       lastUpdated: Date;
+      supplies: MaterialSupply[];
     }>();
 
     for (const order of orders || []) {
@@ -185,13 +190,19 @@ export class ProcurementService {
           const lastUpdated = grn.receivedAt || grn.createdAt || order.createdAt;
 
           const prev = map.get(materialId);
+          // One entry per GRN, however many lines (lots) of the material it has.
+          const supplies = prev?.supplies || [];
+          if (!supplies.some(s => s.grnId === grn.id)) {
+            supplies.push({ poId: order.id, poNumber: order.poNumber, grnId: grn.id, grnNumber: grn.grnNumber, date: lastUpdated });
+          }
           map.set(materialId, {
             material: item.inventoryItem,
             quantity: (prev?.quantity || 0) + stockQty,
             goodsValue: (prev?.goodsValue || 0) + lineGoodsValue,
             gstAmount: (prev?.gstAmount || 0) + lineGst,
             totalAmount: (prev?.totalAmount || 0) + lineGoodsValue + lineGst,
-            lastUpdated: (!prev || lastUpdated > prev.lastUpdated) ? lastUpdated : prev.lastUpdated
+            lastUpdated: (!prev || lastUpdated > prev.lastUpdated) ? lastUpdated : prev.lastUpdated,
+            supplies
           });
         }
       }
@@ -209,7 +220,8 @@ export class ProcurementService {
       goodsValue: Number(data.goodsValue.toFixed(2)),
       gstAmount: Number(data.gstAmount.toFixed(2)),
       totalAmount: Number(data.totalAmount.toFixed(2)),
-      lastUpdated: data.lastUpdated
+      lastUpdated: data.lastUpdated,
+      supplies: data.supplies.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
     }));
   }
 

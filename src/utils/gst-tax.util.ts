@@ -1,4 +1,5 @@
 import prisma from '../lib/prisma';
+import { AppError } from '../middleware/error.middleware';
 
 // Single source of truth for CGST/SGST vs IGST classification, used by both
 // the sales side (Order/ReturnOrder) and the purchase side (ProcurementOrder/
@@ -82,7 +83,51 @@ export function normalizeState(s?: string | null): string {
     if (mapped) cleaned = mapped.toLowerCase();
   }
 
-  return cleaned;
+  return canonicalState(cleaned)?.toLowerCase() ?? cleaned;
+}
+
+const stateKey = (s: string) => s.toLowerCase().replace(/&/g, 'and').replace(/[^a-z]/g, '');
+const DADRA_DAMAN = 'Dadra and Nagar Haveli and Daman and Diu';
+const STATE_BY_KEY = new Map<string, string>([
+  ...Object.values(INDIAN_GST_STATE_MAP).map(name => [stateKey(name), name] as const),
+  // Other spellings, and the two territories merged in 2020.
+  ['damananddiu', DADRA_DAMAN], ['dadraandnagarhaveli', DADRA_DAMAN],
+  ['orissa', 'Odisha'], ['pondicherry', 'Puducherry'], ['uttaranchal', 'Uttarakhand'],
+  ['newdelhi', 'Delhi'], ['nctofdelhi', 'Delhi'], ['andamanandnicobar', 'Andaman and Nicobar Islands'],
+]);
+
+/** The official name of a state typed in any spelling or as its GST code; null when it is not a state (a city, an address). */
+export function canonicalState(raw?: string | null): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const text = raw.trim();
+  if (/^\d{2}$/.test(text)) return canonicalState(INDIAN_GST_STATE_MAP[text]);
+  return STATE_BY_KEY.get(stateKey(text.replace(/^\d{2}\s*[-:]\s*/, ''))) ?? null;
+}
+
+type SupplyParty = { partyType?: string | null; partyId?: string | null; customerId?: string | null };
+
+/**
+ * Place of supply of a sale: the state chosen on the document, else the
+ * state of the buyer's GSTIN, else the buyer's saved state. A city or an
+ * address is never read as a state. Null when none of these is known.
+ */
+export async function resolvePlaceOfSupply(db: any, chosen: string | null | undefined, party: SupplyParty): Promise<string | null> {
+  const picked = canonicalState(chosen);
+  if (picked) return picked;
+  const type = party.partyType || 'CUSTOMER';
+  const id = type === 'CUSTOMER' ? party.customerId || party.partyId : party.partyId;
+  if (!id) return null;
+  const buyer = type === 'FRANCHISE' ? await db.franchise.findUnique({ where: { id }, select: { gstNumber: true } })
+    : type === 'DEALER' ? await db.dealer.findUnique({ where: { id }, select: { gstNumber: true, state: true } })
+    : await db.customer.findUnique({ where: { id }, select: { gstNumber: true, state: true } });
+  return canonicalState(getStateFromGstin(buyer?.gstNumber)) ?? canonicalState(buyer?.state);
+}
+
+/** A tax invoice cannot be made without it: it decides CGST + SGST or IGST. */
+export async function requirePlaceOfSupply(db: any, chosen: string | null | undefined, party: SupplyParty): Promise<string> {
+  const place = await resolvePlaceOfSupply(db, chosen, party);
+  if (!place) throw new AppError("Select the Place of Supply (it decides CGST + SGST or IGST), or save the party's GSTIN or state first.", 400);
+  return place;
 }
 
 /**

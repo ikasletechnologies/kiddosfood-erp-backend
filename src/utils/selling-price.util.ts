@@ -1,3 +1,5 @@
+import { AppError } from '../middleware/error.middleware';
+
 // Single source of truth for the selling price applicable to a sales channel.
 // Used by the product catalog (what POS search shows and lets you bill) and
 // by POS checkout (what is actually charged), so the two can never disagree.
@@ -10,13 +12,47 @@
 // Values are coerced from string/Decimal-like input; NaN, null, undefined and
 // non-positive values all count as "not configured".
 
-export type SellingChannel = 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
+//
+// Upcountry Franchise and White Label are not party types of their own: such a
+// party is a Franchise / Customer record carrying a mark (ledger, balances and
+// GST follow the record), and the mark selects the price. Those two prices
+// never fall back to another price: unset means the item cannot be billed.
+
+export type SellingChannel = 'CUSTOMER' | 'DEALER' | 'FRANCHISE' | 'UPCOUNTRY_FRANCHISE' | 'WHITE_LABEL';
+export type BasePartyType = 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
+
+const MARKED_CHANNELS = {
+  UPCOUNTRY_FRANCHISE: { key: 'upcountryFranchisePrice', label: 'Upcountry Franchise price' },
+  WHITE_LABEL: { key: 'whiteLabelCost', label: 'White Label Cost' },
+} as const;
+
+/** The price list a party buys from, read from its own record (never the client). */
+export async function resolvePartyChannel(tx: any, partyType: BasePartyType, partyId?: string | null): Promise<SellingChannel> {
+  if (partyId && partyType === 'FRANCHISE') {
+    const party = await tx.franchise.findUnique({ where: { id: partyId }, select: { isUpcountry: true } });
+    if (party?.isUpcountry) return 'UPCOUNTRY_FRANCHISE';
+  }
+  if (partyId && partyType === 'CUSTOMER') {
+    const party = await tx.customer.findUnique({ where: { id: partyId }, select: { isWhiteLabel: true } });
+    if (party?.isWhiteLabel) return 'WHITE_LABEL';
+  }
+  return partyType;
+}
+
+/** Upcountry Franchise / White Label lines need their own price; other channels keep their fallback. */
+export function assertChannelPrice(channel: SellingChannel, price: number | null | undefined, productName?: string | null): void {
+  if ((channel === 'UPCOUNTRY_FRANCHISE' || channel === 'WHITE_LABEL') && !(Number(price) > 0)) {
+    throw new AppError(`"${productName || 'This product'}" has no ${MARKED_CHANNELS[channel].label}. Set it in Set Price before billing this party.`, 400);
+  }
+}
 
 type PriceSource = {
   basePrice?: unknown;
   customerPrice?: unknown;
   dealerPrice?: unknown;
   franchisePrice?: unknown;
+  upcountryFranchisePrice?: unknown;
+  whiteLabelCost?: unknown;
 } | null | undefined;
 
 const positive = (v: unknown): number | null => {
@@ -29,6 +65,7 @@ export function resolveSellingPrice(
   inventoryItem: PriceSource,
   product: { basePrice?: unknown } | null | undefined
 ): number | null {
+  if (channel === 'UPCOUNTRY_FRANCHISE' || channel === 'WHITE_LABEL') return positive(inventoryItem?.[MARKED_CHANNELS[channel].key]);
   const channelPrice =
     channel === 'DEALER' ? inventoryItem?.dealerPrice :
     channel === 'FRANCHISE' ? inventoryItem?.franchisePrice :
@@ -44,6 +81,8 @@ export function resolveSellingPrices(
     CUSTOMER: resolveSellingPrice('CUSTOMER', inventoryItem, product),
     DEALER: resolveSellingPrice('DEALER', inventoryItem, product),
     FRANCHISE: resolveSellingPrice('FRANCHISE', inventoryItem, product),
+    UPCOUNTRY_FRANCHISE: resolveSellingPrice('UPCOUNTRY_FRANCHISE', inventoryItem, product),
+    WHITE_LABEL: resolveSellingPrice('WHITE_LABEL', inventoryItem, product),
   };
 }
 

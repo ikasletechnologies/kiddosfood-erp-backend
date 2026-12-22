@@ -1,3 +1,4 @@
+import { resolvePartyChannel } from '../../utils/selling-price.util';
 import prisma from '../../lib/prisma';
 import { FranchiseService } from '../franchise/franchise.service';
 import { resolvePosLine } from '../pos/pos.service';
@@ -97,12 +98,13 @@ export class SalesProfitabilityService {
     items: Array<{ productId?: string; productName?: string; quantity: number; unit?: string; rate?: number; discountPercent?: number; discountAmount?: number; inventoryBatchId?: string | null }>;
     discountAmount?: number;
     partyType?: string;
+    partyId?: string;
   }) {
     const partyType = input.partyType === 'DEALER' ? 'DEALER' : input.partyType === 'FRANCHISE' ? 'FRANCHISE' : 'CUSTOMER';
     const items = (Array.isArray(input.items) ? input.items : [])
       .filter((i) => Number(i?.quantity) > 0)
       .map((i) => ({ ...i, quantity: Number(i.quantity), rate: Number(i.rate) || 0, productName: i.productName || '' }));
-    const priced = await applyAuthoritativePricing(prisma, items, null, partyType);
+    const priced = await applyAuthoritativePricing(prisma, items, null, await resolvePartyChannel(prisma, partyType, input.partyId));
     const { computed } = calculateTotals(priced, Number(input.discountAmount) || 0);
     return this.estimateComputedLines(computed);
   }
@@ -133,13 +135,15 @@ export class SalesProfitabilityService {
   static async estimatePos(input: {
     franchiseId: string;
     partyType?: 'CUSTOMER' | 'DEALER' | 'FRANCHISE';
+    partyId?: string;
     items: Array<{ productId: string; quantity: number; unit?: string; discountPerUnit?: number; inventoryBatchId?: string | null }>;
     manualDiscount?: number;
   }) {
     const partyType = input.partyType === 'DEALER' ? 'DEALER' : input.partyType === 'FRANCHISE' ? 'FRANCHISE' : 'CUSTOMER';
     const scope = await FranchiseService.toInventoryScopeId(prisma, input.franchiseId);
     const items = (Array.isArray(input.items) ? input.items : []).filter((i) => i?.productId && Number(i.quantity) > 0);
-    const resolved = await Promise.all(items.map((i) => resolvePosLine(prisma, i, partyType, scope)));
+    const channel = await resolvePartyChannel(prisma, partyType, input.partyId);
+    const resolved = await Promise.all(items.map((i) => resolvePosLine(prisma, i, channel, scope)));
 
     const subtotal = resolved.reduce((s, l) => s + l.lineTotal, 0);
     const tax = resolved.reduce((s, l) => s + l.lineTax, 0);

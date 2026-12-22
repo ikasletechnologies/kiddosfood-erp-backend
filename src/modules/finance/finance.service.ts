@@ -184,7 +184,7 @@ function resolveOrderItemCost(
   }
   return { cost: 0, source: 'UNAVAILABLE' };
 }
-import { assertBillablePrice } from '../../utils/selling-price.util';
+import { assertBillablePrice, resolvePartyChannel, assertChannelPrice, resolveSellingPrice } from '../../utils/selling-price.util';
 import { InvoiceFulfilmentService } from '../sales/invoice-fulfilment.service';
 import { resolveSkuPriceMaster } from '../../utils/sku-pricing';
 import prisma from '../../lib/prisma';
@@ -197,7 +197,7 @@ import { LotPricingService, scopeWhere } from '../sales/lot-pricing.service';
 import { assertChallanQuantities, challanIssueRefs } from '../sales/stock-issue.util';
 import { FranchiseOrder, ItemCategory, PaymentMode, LedgerType, FranchiseLedgerRefType } from '@prisma/client';
 import { PaymentValidationError } from '../../utils/errors';
-import { splitGstAmount, computeGstUtilization, resolveSellerStatesFor } from '../../utils/gst-tax.util';
+import { splitGstAmount, computeGstUtilization, requirePlaceOfSupply, resolvePlaceOfSupply, resolveSellerStatesFor } from '../../utils/gst-tax.util';
 import { isLotExpired } from '../inventory/lot-eligibility';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
@@ -2813,6 +2813,8 @@ export class FinanceService {
         : { franchiseId: scopeFranchiseId };
       const resolvedInvoicePartyType: 'CUSTOMER' | 'DEALER' | 'FRANCHISE' =
         data.partyType === 'DEALER' ? 'DEALER' : data.partyType === 'FRANCHISE' ? 'FRANCHISE' : 'CUSTOMER';
+      const priceChannel = await resolvePartyChannel(tx, resolvedInvoicePartyType,
+        resolvedInvoicePartyType === 'CUSTOMER' ? data.customerId || data.partyId : data.partyId || sourceFranchiseOrder?.franchiseId);
 
       // A franchise order's goods leave HQ when the order is dispatched. Its
       // invoice records the sale only, and never issues stock a second time.
@@ -3035,18 +3037,17 @@ export class FinanceService {
           if (!product) throw new AppError(`"${item.productName || inv?.name}" is a stock item without a product. Create the product first, then bill it.`, 400);
           lineProductId = product.id;
           const prices = targetSku ? await resolveSkuPriceMaster(tx, targetSku) || inv : inv;
-          const channelPrice =
-            resolvedInvoicePartyType === 'DEALER' ? prices?.dealerPrice :
-              resolvedInvoicePartyType === 'FRANCHISE' ? prices?.franchisePrice :
-                prices?.customerPrice;
-          rate = channelPrice && channelPrice > 0 ? channelPrice : (prices?.basePrice || product?.basePrice || 0);
+          rate = resolveSellingPrice(priceChannel, prices, product) ?? 0;
           gst = inv?.gstRate ?? product?.taxPercent ?? 0;
           // A chosen lot only fixes which stock (and cost) the line draws
           // from; the price is the product's channel price either way.
           if (lotLine) gst = lotLine.taxPercent;
           if (online) { rate = Number(item.rate); gst = Number(item.gst); }
-          else assertBillablePrice(product, rate);
-          if (resolvedInvoicePartyType === 'CUSTOMER') {
+          else {
+            assertChannelPrice(priceChannel, rate, product.name);
+            assertBillablePrice(product, rate);
+          }
+          if (priceChannel === 'CUSTOMER') {
             autoDiscountType = inv?.discountType || product?.discountType || 'PERCENT';
             autoDiscountValue = Number(inv?.discountValue ?? product?.discountValue ?? 0);
           }
@@ -3143,7 +3144,10 @@ export class FinanceService {
       const roundOff = Math.round((finalAmount - preRoundTotal) * 100) / 100;
 
       // Payment status is judged against the final payable (after round-off).
-      const received = data.receivedAmount || 0;
+      const received = Number(data.receivedAmount ?? 0);
+      if (!Number.isFinite(received) || received < 0 || received > finalAmount + 0.01) {
+        throw new AppError(`Received amount must be between 0 and the invoice total (₹${finalAmount.toFixed(2)}).`, 400);
+      }
       let paymentStatus = 'UNPAID';
       if (received >= finalAmount - 0.01) {
         paymentStatus = 'PAID';
@@ -3161,6 +3165,12 @@ export class FinanceService {
       }
 
       // SELLER franchise is resolved as sellerFranchiseId above.
+
+      const supplyParty = { partyType: data.partyType, partyId: data.partyId, customerId: data.customerId };
+      // A paid website order ships even if its address has no readable state.
+      const placeOfSupply = online
+        ? await resolvePlaceOfSupply(tx, data.stateOfSupply, supplyParty)
+        : await requirePlaceOfSupply(tx, data.stateOfSupply, supplyParty);
 
       const order = await tx.order.create({
         data: {
@@ -3180,7 +3190,7 @@ export class FinanceService {
           totalAmount: finalAmount,
           paymentStatus,
           paymentType: data.paymentType || 'CASH',
-          stateOfSupply: data.stateOfSupply || null,
+          stateOfSupply: placeOfSupply,
           inventory_deducted: Boolean(data.sourceDeliveryChallanId),
           orderItems: {
             create: orderItemsData
@@ -6828,10 +6838,9 @@ export class FinanceService {
         date: (inv.billDate || inv.createdAt).toISOString().split('T')[0],
         vendorName: inv.vendor?.name || '—',
         vendorGstin: inv.vendor?.gstNumber || '—',
-        // No placeOfSupply field is persisted anywhere for purchases (unlike
-        // Order.stateOfSupply on the sales side) — the vendor's own master
-        // state is the closest real, non-fabricated stand-in.
-        placeOfSupply: inv.vendor?.state || '—',
+        // Bills made from a GRN, and older ones, have no place of supply: the
+        // vendor's own state stands in for it.
+        placeOfSupply: inv.stateOfSupply || inv.vendor?.state || '—',
         taxableValue,
         taxRate: taxableValue > 0 ? Number(((totalTax / taxableValue) * 100).toFixed(2)) : 0,
         igst: inv.igst || 0,
@@ -8106,9 +8115,15 @@ export class FinanceService {
         : Promise.resolve([])
     ]);
 
+    const [upcountry, whiteLabel] = await Promise.all([
+      prisma.franchise.findMany({ where: { isUpcountry: true }, select: { id: true } }),
+      prisma.customer.findMany({ where: { isWhiteLabel: true }, select: { id: true } }),
+    ]);
+    const marks = new Map([...upcountry.map(f => [f.id, 'UPCOUNTRY_FRANCHISE'] as const), ...whiteLabel.map(c => [c.id, 'WHITE_LABEL'] as const)]);
     const parties: any[] = receivableRows.map((r) => ({
       id: r.id,
       partyType: r.partyType,
+      partyMark: marks.get(r.id) ?? null,
       name: r.name,
       email: r.email,
       phone: r.phone,

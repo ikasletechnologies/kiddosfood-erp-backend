@@ -43,6 +43,15 @@ export class AccountController {
     }
   }
 
+  static async update(req: Request, res: Response) {
+    try {
+      const { name, type, balance } = req.body || {};
+      res.json(await AccountService.updateAccount(req.params.id, { name, type, balance }, (req as any).user));
+    } catch (error: any) {
+      res.status(error.statusCode || 500).json({ error: error.message });
+    }
+  }
+
   static async delete(req: Request, res: Response) {
     try {
       const user = (req as any).user;

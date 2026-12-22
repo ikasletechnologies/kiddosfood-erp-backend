@@ -45,7 +45,7 @@ async function pack() {
 const place = async (p: any, quantity: number) => ok(await api('POST', '/api/franchise-orders', faA, { orderType: 'STOCK', items: [{ productId: p.product.id, quantity }] }), 201);
 const move = (id: string, status: string, user: any = sa) => api('PATCH', `/api/franchise-orders/${id}/status`, user, { status });
 const billBody = (p: any, order: any, quantity: number, line: any = {}) => ({
-  franchiseId: hq.id, partyType: 'FRANCHISE', partyId: A.id, sourceFranchiseOrderId: order.id, pendingAllocationConfirmed: true,
+  franchiseId: hq.id, partyType: 'FRANCHISE', partyId: A.id, stateOfSupply: 'Tamil Nadu', sourceFranchiseOrderId: order.id, pendingAllocationConfirmed: true,
   items: [{ productId: p.product.id, productName: p.product.name, quantity, unit: 'PC', price: 100, ...line }],
 });
 const hqStock = async (p: any) => (await prisma.inventoryItem.findUniqueOrThrow({ where: { id: p.item.id } })).currentStock;

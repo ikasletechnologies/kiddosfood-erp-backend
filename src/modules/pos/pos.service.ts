@@ -6,11 +6,12 @@ import { FinanceService } from '../finance/finance.service';
 import { AccountService } from '../finance/account.service';
 import { FranchiseService } from '../franchise/franchise.service';
 import { isRealUnit } from '../../utils/order-item-unit.util';
-import { assertBillablePrice, resolveSellingPrice } from '../../utils/selling-price.util';
+import { assertBillablePrice, resolveSellingPrice, resolvePartyChannel, assertChannelPrice, type SellingChannel } from '../../utils/selling-price.util';
 import { LotPricingService } from '../sales/lot-pricing.service';
 import { convertMeasurement, ValidUnit } from '@businessgroupikasle/erp-units';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog } from '../../lib/audit-log';
+import { resolveSellerState } from '../../utils/gst-tax.util';
 import { assertCanActOnFranchise, ownerKeyOf, ActingUser } from '../../utils/ownership.util';
 
 // Legacy step-by-step POS order (audit H-08): only forward kitchen progress.
@@ -41,7 +42,7 @@ async function nextDocumentNumber(tx: any, key: string, prefix: string, pad = 5)
 export async function resolvePosLine(
   tx: any,
   item: any,
-  resolvedPartyType: 'CUSTOMER' | 'DEALER' | 'FRANCHISE',
+  channel: SellingChannel,
   scopeFranchiseId: string | null,
 ) {
   const productId = item.productId || item.id;
@@ -63,13 +64,14 @@ export async function resolvePosLine(
   // Same resolver the product catalog uses for what POS search shows,
   // so the price shown is exactly the price charged.
   const priceMaster = product.sku ? await resolveSkuPriceMaster(tx, product.sku) : null;
-  const unitPrice = resolveSellingPrice(resolvedPartyType, priceMaster || inv, product) ?? 0;
+  const unitPrice = resolveSellingPrice(channel, priceMaster || inv, product) ?? 0;
+  assertChannelPrice(channel, unitPrice, product.name);
   assertBillablePrice(product, unitPrice);
   if (unitPrice <= 0) {
     throw new Error(`"${product.name}" has no selling price configured. Please update it in Inventory before selling.`);
   }
 
-  const discountValue = resolvedPartyType === 'CUSTOMER' ? (inv?.discountValue ?? product.discountValue ?? 0) : 0;
+  const discountValue = channel === 'CUSTOMER' ? (inv?.discountValue ?? product.discountValue ?? 0) : 0;
   const discountType = inv?.discountType || product.discountType || 'PERCENT';
   const masterDiscountPerUnit = discountValue > 0
     ? (discountType === 'PERCENT' ? unitPrice * (discountValue / 100) : discountValue)
@@ -108,6 +110,8 @@ export async function resolvePosLine(
   };
 }
 
+const COUNTER_BILL_DESCRIPTION = 'POS Counter Billing Sale';
+
 export class POSService {
 
   // --- NEW NATIVE API FLOW (Step-by-Step) ---
@@ -145,6 +149,7 @@ export class POSService {
           status: 'PENDING',
           paymentStatus: 'UNPAID',
           orderType: data.orderType || 'TAX_INVOICE',
+          stateOfSupply: await resolveSellerState(fid),
           subTotal: 0, 
           taxAmount: 0, 
           discountAmount: 0, 
@@ -635,7 +640,8 @@ export class POSService {
       // Customer discount smuggled into a Dealer/Franchise sale — can never
       // reach the invoice.
       const scopeFranchiseId = await FranchiseService.toInventoryScopeId(tx, fid);
-      const resolvedLines = await Promise.all(data.items.map((item: any) => resolvePosLine(tx, item, resolvedPartyType, scopeFranchiseId)));
+      const channel = await resolvePartyChannel(tx, resolvedPartyType, resolvedEntityId);
+      const resolvedLines = await Promise.all(data.items.map((item: any) => resolvePosLine(tx, item, channel, scopeFranchiseId)));
 
       const serverSubtotal = Number(resolvedLines.reduce((s, l) => s + l.lineTotal, 0).toFixed(2));
       const serverTax = Number(resolvedLines.reduce((s, l) => s + l.lineTax, 0).toFixed(2));
@@ -683,6 +689,8 @@ export class POSService {
           partyId: resolvedPartyId || null,
           customerName: data.customerName || null,
           orderType: 'TAX_INVOICE',
+          // Goods handed over at the counter are supplied in the seller's state.
+          stateOfSupply: await resolveSellerState(fid),
           subTotal: serverSubtotal,
           taxAmount: serverTax,
           discountAmount: finalDiscountAmount,
@@ -728,7 +736,7 @@ export class POSService {
           taxAmount: order.taxAmount,
           finalAmount: order.totalAmount,
           status: paymentStatus === 'PAID' ? 'PAID' : 'PENDING',
-          description: isCreditSale ? 'POS Counter Billing Sale (Credit)' : 'POS Counter Billing Sale',
+          description: isCreditSale ? `${COUNTER_BILL_DESCRIPTION} (Credit)` : COUNTER_BILL_DESCRIPTION,
           notes: displayName ? `Counter Sale - ${displayName}` : 'Counter Sale'
         }
       });
@@ -917,7 +925,9 @@ export class POSService {
   }
 
   static async getAllOrders(filters: any) {
-    const where: any = { ...filters };
+    const { counterOnly, ...where }: any = { ...filters };
+    // Checkout is the only writer of this description (credit bills add a suffix).
+    if (counterOnly) where.invoice = { description: { startsWith: COUNTER_BILL_DESCRIPTION } };
     if (where.search) {
       const rawSearch = String(where.search).trim();
       const cleanSearch = rawSearch.replace(/^#+/, '').trim();
@@ -938,7 +948,9 @@ export class POSService {
       include: { 
         orderItems: { include: { product: true } }, 
         customer: true, 
-        payments: true 
+        payments: true,
+        // A receipt covering several bills is recorded here, not in payments.
+        ...(counterOnly ? { invoice: { select: { allocations: { select: { amount: true, payment: { select: { status: true, isCancelled: true } } } } } } } : {})
       },
       orderBy: { createdAt: 'desc' }
     });

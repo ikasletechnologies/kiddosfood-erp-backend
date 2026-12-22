@@ -1,7 +1,13 @@
 import prisma from '../../lib/prisma';
 import { FranchiseService } from '../franchise/franchise.service';
 import { PaymentValidationError } from '../../utils/errors';
+import { AppError } from '../../middleware/error.middleware';
+import { actorFromUser, writeAuditLog } from '../../lib/audit-log';
 
+
+/** Everything that can point at an account. One row in any of them means the account is in use. */
+const ACCOUNT_HISTORY = { payments: true, expenses: true, cheques: true, vendorLedgers: true, customerLedgers: true } as const;
+const hasHistory = (count: Record<keyof typeof ACCOUNT_HISTORY, number>) => Object.values(count).some(n => n > 0);
 
 /**
  * AccountService
@@ -67,12 +73,13 @@ export class AccountService {
         // Only posted, non-cancelled payments count as "activity" — same
         // convention as the Day Book / All Transactions reports.
         payments: { where: { status: 'PAID', isCancelled: false }, orderBy: { createdAt: 'desc' }, take: 1 },
-        expenses: { orderBy: { createdAt: 'desc' }, take: 1 }
+        expenses: { orderBy: { createdAt: 'desc' }, take: 1 },
+        _count: { select: ACCOUNT_HISTORY }
       }
     });
 
     // Add a virtual 'lastTransaction' property for the UI
-    return accounts.map(acc => {
+    return accounts.map(({ _count, ...acc }) => {
       const lastPayment = acc.payments[0];
       const lastExpense = acc.expenses[0];
 
@@ -87,7 +94,7 @@ export class AccountService {
         lastTransaction = { type: 'OUTFLOW', amount: lastExpense.amount, date: lastExpense.createdAt, note: lastExpense.payee || lastExpense.category || 'Business Expense' };
       }
 
-      return { ...acc, lastTransaction };
+      return { ...acc, lastTransaction, hasHistory: hasHistory(_count) };
     });
   }
 
@@ -128,6 +135,71 @@ export class AccountService {
         status: 'ACTIVE',
         franchiseId: data.franchiseId || null
       }
+    });
+  }
+
+  /**
+   * Rename an account at any time. Its type and opening balance can be
+   * corrected only until the account is used: after that, payments of its type
+   * already point at it and its balance is the sum of those payments.
+   */
+  static async updateAccount(id: string, data: { name?: unknown; type?: unknown; balance?: unknown }, actor?: any) {
+    return prisma.$transaction(async (tx) => {
+      // Locked so a payment cannot land between the "is it used" check and the write.
+      await tx.$queryRaw`SELECT id FROM "Account" WHERE id = ${id} FOR UPDATE`;
+      const found = await tx.account.findUnique({ where: { id }, include: { _count: { select: ACCOUNT_HISTORY } } });
+      if (!found) throw new AppError('Account not found', 404);
+      const { _count, ...account } = found;
+      const changes: { name?: string; type?: 'CASH' | 'BANK' | 'UPI'; balance?: number } = {};
+
+      if (data.name !== undefined) {
+        const name = typeof data.name === 'string' ? data.name.trim() : '';
+        if (!name) throw new AppError('Account name is required.', 400);
+        if (name !== account.name) {
+          // HQ's accounts carry either HQ's id or none.
+          const hqOwned = !(await this.branchOnly(account.franchiseId, tx));
+          const same = await tx.account.findFirst({
+            where: {
+              id: { not: id },
+              name: { equals: name, mode: 'insensitive' },
+              ...(hqOwned ? { OR: [{ franchiseId: null }, { franchise: { isHQ: true } }] } : { franchiseId: account.franchiseId }),
+            },
+          });
+          if (same) throw new AppError(`An account named "${name}" already exists.`, 400);
+          changes.name = name;
+        }
+      }
+      if (data.type !== undefined && data.type !== account.type) {
+        if (!['CASH', 'BANK', 'UPI'].includes(data.type as string)) throw new AppError('Account type must be Cash, Bank or UPI.', 400);
+        changes.type = data.type as 'CASH' | 'BANK' | 'UPI';
+      }
+      if (data.balance !== undefined && data.balance !== account.balance) {
+        const balance = data.balance;
+        if (typeof balance !== 'number' || !Number.isFinite(balance) || Math.abs(balance) > this.MAX_ACCOUNT_BALANCE) {
+          throw new AppError(`Opening balance is not valid. Please check the value (max ₹${this.MAX_ACCOUNT_BALANCE.toLocaleString('en-IN')}).`, 400);
+        }
+        changes.balance = balance;
+      }
+
+      if ((changes.type || changes.balance !== undefined) && hasHistory(_count)) {
+        throw new AppError('This account already has transactions, so only its name can be changed.', 400);
+      }
+      // The warehouse fund finds its account by this code and pays from it in cash.
+      if (changes.type && account.accountCode === 'CW-FUND') {
+        throw new AppError('The Central Warehouse fund must stay a cash account.', 400);
+      }
+      if (!Object.keys(changes).length) return account;
+
+      const updated = await tx.account.update({ where: { id }, data: changes });
+      await writeAuditLog(tx, {
+        module: 'FINANCE',
+        action: 'ACCOUNT_UPDATED',
+        recordId: id,
+        oldValue: Object.fromEntries(Object.keys(changes).map(key => [key, (account as any)[key]])),
+        newValue: changes,
+        actor: actorFromUser(actor),
+      });
+      return updated;
     });
   }
 
@@ -291,6 +363,10 @@ export class AccountService {
             ...(franchiseId ? { franchiseId } : {})
           }
         });
+        // HQ's own cash account may carry no franchise id (see branchOnly).
+        if (!account && franchiseId && !(await this.branchOnly(franchiseId, db))) {
+          account = await db.account.findFirst({ where: { type: 'CASH', status: 'ACTIVE', franchiseId: null } });
+        }
       }
 
       if (!account) {

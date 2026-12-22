@@ -65,6 +65,16 @@ export class FranchiseController {
         if (current?.status !== status) return res.status(403).json({ error: 'Only a Super Admin can change a franchise status' });
       }
       const updateData: any = {};
+      if (req.body.isUpcountry !== undefined) {
+        // It selects the price the franchise pays, so only HQ sets it.
+        const isUpcountry = req.body.isUpcountry === true;
+        const current = await prisma.franchise.findUnique({ where: { id: req.params.id }, select: { isUpcountry: true, isHQ: true } });
+        if (current && current.isUpcountry !== isUpcountry) {
+          if (actor.role !== 'SUPER_ADMIN') return res.status(403).json({ error: 'Only a Super Admin can change the Upcountry Franchise setting' });
+          if (current.isHQ) return res.status(400).json({ error: 'Headquarters cannot be an Upcountry Franchise' });
+          updateData.isUpcountry = isUpcountry;
+        }
+      }
       if (name !== undefined) updateData.name = name;
       if (location !== undefined) updateData.location = location;
       if (ownerName !== undefined) updateData.ownerName = ownerName;

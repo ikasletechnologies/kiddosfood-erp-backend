@@ -216,6 +216,8 @@ app.get('/api/products', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_
 app.post('/api/products', authenticate, authorizeRole(['SUPER_ADMIN']), ProductController.create);
 app.post('/api/products/bulk-import', authenticate, authorizeRole(['SUPER_ADMIN']), ProductController.bulkImport);
 app.post('/api/products/link', authenticate, authorizeRole(['SUPER_ADMIN']), ProductController.linkExistingProduct);
+app.get('/api/products/gst-details', authenticate, authorizeRole(['SUPER_ADMIN']), ProductController.getGstDetails);
+app.put('/api/products/gst-details', authenticate, authorizeRole(['SUPER_ADMIN']), ProductController.saveGstDetails);
 app.get('/api/products/bulk-names', authenticate, ProductController.getBulkProducts);
 app.get('/api/products/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ProductController.getOne);
 app.patch('/api/products/:id', authenticate, authorizeRole(['SUPER_ADMIN']), ProductController.update);
@@ -359,6 +361,7 @@ app.get('/api/accounting/ledger-summary', authenticate, authorizeRole(['FRANCHIS
 app.get('/api/accounts', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AccountController.getAll);
 app.get('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('account'), AccountController.getById);
 app.post('/api/accounts', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), AccountController.create);
+app.patch('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('account'), AccountController.update);
 app.delete('/api/accounts/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), owns('account'), AccountController.delete);
 
 // Dashboard

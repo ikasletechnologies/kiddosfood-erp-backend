@@ -40,6 +40,8 @@ const DOCUMENT_TYPES = [
 // Entity types that may carry attachments, and how to confirm the record exists.
 const ENTITY_LOOKUP: Record<string, (id: string) => Promise<unknown>> = {
   SALES_ORDER: (id) => prisma.salesOrder.findUnique({ where: { id }, select: { id: true } }),
+  // The vendor's own bill, scanned or as a PDF.
+  VENDOR_BILL: (id) => prisma.vendorInvoice.findUnique({ where: { id }, select: { id: true } }),
   // Supporting evidence for a Batch Recall (lab report, complaint, photos).
   BATCH_RECALL: (id) => prisma.batchRecall.findUnique({ where: { id }, select: { id: true } }),
 };
@@ -88,6 +90,7 @@ export class AttachmentService {
     if (!entityId) throw new AppError('entityId is required', 400);
     if (!(await ENTITY_LOOKUP[entityType](entityId))) throw new AppError('The document to attach to was not found', 404);
     if (entityType === 'SALES_ORDER') await assertOwns(user, 'salesOrder', entityId);
+    else if (entityType === 'VENDOR_BILL') await assertOwns(user, 'vendorBill', entityId);
     else if (user.role !== 'SUPER_ADMIN') throw new AppError('Forbidden: only HQ can attach files to this record.', 403);
 
     const kind = body.kind === 'IMAGE' ? 'IMAGE' : 'DOCUMENT';
@@ -110,10 +113,13 @@ export class AttachmentService {
     const count = await prisma.attachment.count({ where: { entityType, entityId } });
     if (count >= MAX_PER_ENTITY) throw new AppError(`A document can have at most ${MAX_PER_ENTITY} attachments`, 422);
 
+    // A bill's file belongs to the bill's branch, also when HQ attached it.
+    const bill = entityType === 'VENDOR_BILL' ? await prisma.vendorInvoice.findUnique({ where: { id: entityId }, select: { vendor: { select: { franchiseId: true } } } }) : null;
+
     const row = await prisma.attachment.create({
       data: {
         entityType, entityId, kind, fileName, mimeType, size: data.length, data,
-        franchiseId: user.franchiseId || null, uploadedBy: user.userId,
+        franchiseId: bill ? bill.vendor.franchiseId : user.franchiseId || null, uploadedBy: user.userId,
       },
       select: META_SELECT,
     });

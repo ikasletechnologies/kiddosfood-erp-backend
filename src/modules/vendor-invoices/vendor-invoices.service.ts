@@ -1,8 +1,11 @@
 import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
-import { splitGstAmount, resolveSellerState } from '../../utils/gst-tax.util';
-import { assertBranchMayBuy, VendorScope } from '../procurement/purchase-scope';
-import { purchaseBusinessDate } from '../procurement/purchase-dates';
+import { canonicalState, getStateFromGstin, splitGstAmount, resolveSellerState } from '../../utils/gst-tax.util';
+import { PurchaseType } from '@prisma/client';
+import { assertBranchMayBuy, assertSameBooks, FINISHED_GOODS_FROM_HQ, VendorScope } from '../procurement/purchase-scope';
+import { purchaseBusinessDate, purchaseDateValue } from '../procurement/purchase-dates';
+import { normalizePaymentTerms } from '../procurement/po-payment-terms';
+import { HSN_CODE } from '../product/gst-details.service';
 import { billOutstanding, lockVendor, postVendorLedger, returnedByBill, syncVendorSettlement } from '../procurement/vendor-settlement';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
@@ -24,6 +27,63 @@ function billDateOf(value: unknown): Date | undefined {
   if (isNaN(date.getTime())) throw new AppError('Invalid bill date.', 400);
   if (purchaseBusinessDate(date) > purchaseBusinessDate()) throw new AppError('Bill date cannot be in the future.', 400);
   return date;
+}
+
+/** What the Purchase Order form asks, on a bill typed without an order. */
+export interface BillOrderDetails {
+  purchaseType?: string;
+  /** Day the goods were ordered; the bill's own date when it is not given. */
+  poDate?: string;
+  expectedDeliveryDate?: string;
+  paymentTerms?: string;
+  warehouseId?: string;
+  internalNotes?: string;
+  vendorNotes?: string;
+  /** Place of supply; our own state when it is not given. */
+  stateOfSupply?: string;
+  /** Paise added to (or taken off) the bill to make it a whole rupee. */
+  roundOff?: number;
+}
+
+const dayOf = (value: unknown, label: string): Date | undefined => {
+  if (value === undefined || value === null || value === '') return undefined;
+  let day: string;
+  try { day = purchaseDateValue(value, label); } catch (error: any) { throw new AppError(error.message, 400); }
+  return new Date(`${day}T00:00:00.000+05:30`);
+};
+const textOf = (value: unknown) => (typeof value === 'string' && value.trim()) || null;
+
+/** These details as columns of the order that stands behind the bill. */
+function orderColumns(data: BillOrderDetails, billDate?: Date) {
+  const purchaseType = data.purchaseType || 'RAW_MATERIAL';
+  if (!Object.keys(PurchaseType).includes(purchaseType)) throw new AppError(`Unknown purchase type "${purchaseType}".`, 400);
+  const poDate = dayOf(data.poDate, 'PO Date');
+  if (poDate && purchaseBusinessDate(poDate) > purchaseBusinessDate()) throw new AppError('PO Date cannot be in the future.', 400);
+  return {
+    purchaseType: purchaseType as PurchaseType,
+    createdAt: poDate || billDate || new Date(),
+    expectedDeliveryDate: dayOf(data.expectedDeliveryDate, 'Expected Delivery') ?? null,
+    paymentTerms: normalizePaymentTerms(data.paymentTerms),
+    warehouseId: textOf(data.warehouseId),
+    internalNotes: textOf(data.internalNotes),
+    vendorNotes: textOf(data.vendorNotes),
+  };
+}
+
+function roundOffOf(value: unknown): number {
+  if (value === undefined || value === null || value === '') return 0;
+  const amount = Number(value);
+  if (!Number.isFinite(amount) || Math.abs(amount) > 0.501) throw new AppError('Round off cannot be more than 50 paise.', 400);
+  return Number(amount.toFixed(2));
+}
+
+/** The typed lines, each HSN code checked. */
+function billLines(items: unknown): any[] {
+  return (Array.isArray(items) ? items : []).map((line, i) => {
+    const hsnCode = String(line?.hsnCode ?? '').trim();
+    if (hsnCode && !HSN_CODE.test(hsnCode)) throw new AppError(`Item ${i + 1}: HSN code must be 4, 6 or 8 digits.`, 400);
+    return hsnCode ? { ...line, hsnCode } : line;
+  });
 }
 
 export class VendorInvoiceService {
@@ -170,7 +230,7 @@ export class VendorInvoiceService {
     paymentType?: string;
     /** The user has seen the "may be the same purchase" warning and wants this bill anyway. */
     confirmDuplicate?: boolean;
-  }, actor?: AuditActor) {
+  } & BillOrderDetails, actor?: AuditActor) {
     const invoiceNumber = billNumberOf(data.invoiceNumber);
     const billDate = billDateOf(data.billDate);
     return prisma.$transaction(async (tx) => {
@@ -185,16 +245,28 @@ export class VendorInvoiceService {
         if (actualPoId && actualPoId !== source.poId) throw new Error('The GRN does not belong to this Purchase Order.');
         actualPoId = source.poId;
       }
+      let warehouseId: string | null = null;
+      let stateOfSupply: string | null = null;
+      let roundOff = 0;
       let commercials: { subtotal: number; cgst: number; sgst: number; igst: number; taxAmount: number; discountAmount: number; freightCost: number; amount: number; warehouseId: string | null } | null = null;
 
       if (!actualPoId) {
         const owner = await tx.vendor.findUnique({ where: { id: data.vendorId }, select: { franchiseId: true } });
         if (!owner) throw new AppError('Vendor not found.', 404);
         if (!(Number(data.amount) > 0)) throw new AppError('Bill amount must be greater than zero.', 400);
+        const details = orderColumns(data, billDate);
+        const lines = billLines(data.items);
+        warehouseId = details.warehouseId;
+        roundOff = roundOffOf(data.roundOff);
+        const ourState = await resolveSellerState(owner.franchiseId);
+        stateOfSupply = data.stateOfSupply ? canonicalState(data.stateOfSupply) : canonicalState(ourState);
+        if (data.stateOfSupply && !stateOfSupply) throw new AppError('State of Supply is not a valid state.', 400);
+        if (warehouseId) await assertSameBooks(tx, data.vendorId, { warehouseId });
+        if (owner.franchiseId && details.purchaseType.startsWith('FINISHED_GOOD')) throw new AppError(FINISHED_GOODS_FROM_HQ, 400);
         // The goods value, when only the total was sent.
         if (data.subtotal == null) {
           const tax = data.taxAmount ?? ((data.cgst || 0) + (data.sgst || 0) + (data.igst || 0));
-          data = { ...data, subtotal: Number((data.amount - tax + (data.discountAmount || 0) - (data.freightCost || 0)).toFixed(2)) };
+          data = { ...data, subtotal: Number((data.amount - tax + (data.discountAmount || 0) - (data.freightCost || 0) - roundOff).toFixed(2)) };
         }
         if (!data.confirmDuplicate) await this.assertNotReceivedAlready(tx, data.vendorId, Number(data.amount));
         if (owner.franchiseId) {
@@ -216,9 +288,9 @@ export class VendorInvoiceService {
             discountAmount: data.discountAmount || 0,
             freightCost: data.freightCost || 0,
             poNumber: `DPO-${Date.now().toString().slice(-6)}`,
-            purchaseType: 'RAW_MATERIAL',
             received: true,
-            items: data.items || [],
+            items: lines,
+            ...details,
           }
         });
         actualPoId = directPo.id;
@@ -237,14 +309,11 @@ export class VendorInvoiceService {
             discountAmount: data.discountAmount || 0,
             freightCost: data.freightCost || 0,
             amount: data.amount,
-            warehouseId: null,
+            warehouseId,
           };
         } else if (data.taxAmount) {
-          const [vendor, sellerState] = await Promise.all([
-            tx.vendor.findUnique({ where: { id: data.vendorId }, select: { state: true } }),
-            resolveSellerState(owner.franchiseId)
-          ]);
-          const split = splitGstAmount(data.taxAmount, vendor?.state, sellerState);
+          const vendor = await tx.vendor.findUnique({ where: { id: data.vendorId }, select: { state: true, gstNumber: true } });
+          const split = splitGstAmount(data.taxAmount, getStateFromGstin(vendor?.gstNumber) || vendor?.state, stateOfSupply || ourState);
           commercials = {
             subtotal: data.subtotal ?? data.amount,
             cgst: split.cgst,
@@ -254,7 +323,7 @@ export class VendorInvoiceService {
             discountAmount: data.discountAmount || 0,
             freightCost: data.freightCost || 0,
             amount: data.amount,
-            warehouseId: null,
+            warehouseId,
           };
         }
       } else {
@@ -288,7 +357,7 @@ export class VendorInvoiceService {
       const finalTaxAmount = commercials?.taxAmount ?? data.taxAmount ?? 0;
       const finalDiscountAmount = data.discountAmount ?? commercials?.discountAmount ?? 0;
       const finalFreightCost = data.freightCost ?? commercials?.freightCost ?? 0;
-      const finalAmount = Number((finalSubtotal - finalDiscountAmount + finalTaxAmount + finalFreightCost).toFixed(2));
+      const finalAmount = Number((finalSubtotal - finalDiscountAmount + finalTaxAmount + finalFreightCost + roundOff).toFixed(2));
 
       let invoiceId: string;
 
@@ -353,10 +422,12 @@ export class VendorInvoiceService {
             igst: commercials?.igst,
             discountAmount: finalDiscountAmount,
             freightCost: finalFreightCost,
-            warehouseId: commercials?.warehouseId,
+            warehouseId: commercials ? commercials.warehouseId : warehouseId,
             status: 'PENDING',
             billDate: billDate || new Date(),
             paymentType: data.paymentType || 'CASH',
+            stateOfSupply,
+            roundOff,
           }
         });
         invoiceId = created.id;

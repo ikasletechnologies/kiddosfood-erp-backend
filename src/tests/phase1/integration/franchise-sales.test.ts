@@ -24,7 +24,7 @@ after(async () => { await srv?.close(); });
 
 const api = (method: string, path: string, body?: any, user: any = faA) => call(srv.base, method, path, tokenFor(user), body);
 const ok = (res: any, status = 200) => { assert.equal(res.status, status, JSON.stringify(res.body)); return res.body; };
-const customer = (franchiseId = A.id) => prisma.customer.create({ data: { name: `Cust ${uid()}`, phone: `9${Math.floor(1e8 + Math.random() * 9e8)}`, franchiseId } });
+const customer = (franchiseId = A.id) => prisma.customer.create({ data: { name: `Cust ${uid()}`, state: 'Tamil Nadu', phone: `9${Math.floor(1e8 + Math.random() * 9e8)}`, franchiseId } });
 
 /** A pack the branch holds in lots of `sizes`, and HQ holds too. Customer price Rs.100 + 5%. */
 async function pack(sizes = [20]) {

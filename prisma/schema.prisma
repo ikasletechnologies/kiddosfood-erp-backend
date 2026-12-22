@@ -73,6 +73,8 @@ model Customer {
   openingBalanceType String?
   asOfDate           DateTime?
   creditLimit        Float?
+  // White Label party: billed at the product's White Label amount (HQ sales).
+  isWhiteLabel       Boolean           @default(false)
   createdAt          DateTime          @default(now())
   updatedAt          DateTime          @updatedAt
   franchiseId        String?
@@ -154,6 +156,8 @@ model Franchise {
   contactNum         String
   status             String             @default("ACTIVE")
   isHQ               Boolean            @default(false)
+  // Upcountry Franchise party: buys at the Upcountry Franchise price.
+  isUpcountry        Boolean            @default(false)
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   dashboardPassword  String?
@@ -608,6 +612,10 @@ model VendorInvoice {
   discountAmount   Float?           @default(0)
   freightCost      Float?           @default(0)
   advanceApplied   Float            @default(0)
+  // Where the supply is made; with the vendor's state it decides CGST + SGST or IGST.
+  stateOfSupply    String?
+  // Already inside `amount`.
+  roundOff         Float            @default(0)
   warehouseId      String?
   // Bill payment TERMS (Cash vs Credit), distinct from how it's later
   // actually settled (Payment.paymentMode: CASH/BANK/UPI/CHEQUE). A Credit
