@@ -204,7 +204,7 @@ app.post('/api/orders', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderC
 app.post('/api/orders/:id/items', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderController.addItems);
 app.patch('/api/orders/:id/status', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderController.updateStatus);
 app.post('/api/orders/:id/pay', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderController.addPayment);
-app.post('/api/orders/checkout', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderController.checkout); // Legacy compatibility fallback
+app.post('/api/orders/checkout', authenticate, authorizeRole(['FRANCHISE_ADMIN']), ownParty, OrderController.checkout); // Legacy compatibility fallback
 
 // Queries
 app.get('/api/orders', authenticate, authorizeRole(['FRANCHISE_ADMIN']), OrderController.getAll);
