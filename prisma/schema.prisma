@@ -206,6 +206,7 @@ model Franchise {
   alerts             Alert[]
   documents          FranchiseDocument[]
   chatConversations  ChatConversation[]
+  shippingLocations  ShippingPickupLocation[]
 }
 
 model DailySettlement {
@@ -662,6 +663,7 @@ model Product {
   batches         ProductBatch[]
   recipe          Recipe?
   recipeLink      RecipeProduct?
+  shippingSize    ProductShippingSize?
 }
 
 model Recipe {
@@ -2148,6 +2150,7 @@ model Warehouse {
   bins                 WarehouseBin[]
   wasteEntries         WasteEntry[]
   productBatches       ProductBatch[]
+  shippingLocations    ShippingPickupLocation[]
 }
 
 model WarehouseBin {
@@ -3179,4 +3182,151 @@ model FranchiseDocument {
 
   @@unique([familyId, version])
   @@index([franchiseId, status, category])
+}
+
+model ShippingPickupLocation {
+  id             String     @id @default(uuid())
+  nickname       String     @unique @db.VarChar(36)
+  warehouseId    String?
+  franchiseId    String?
+  contactName    String
+  phone          String
+  email          String
+  address        String
+  address2       String?
+  city           String
+  state          String
+  pincode        String
+  isActive       Boolean    @default(true)
+  isDefault      Boolean    @default(false)
+  providerId     String?
+  providerStatus String     @default("NOT_REGISTERED")
+  providerError  String?
+  createdBy      String
+  updatedBy      String
+  createdAt      DateTime   @default(now())
+  updatedAt      DateTime   @updatedAt
+  warehouse      Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  franchise      Franchise? @relation(fields: [franchiseId], references: [id], onDelete: Restrict)
+  shipments      Shipment[]
+}
+
+model ProductShippingSize {
+  id          String   @id @default(uuid())
+  productId   String   @unique
+  weightGrams Int
+  lengthCm    Float
+  breadthCm   Float
+  heightCm    Float
+  updatedBy   String
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+  product     Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+}
+
+model Shipment {
+  id                  String                  @id @default(uuid())
+  shipmentNumber      String                  @unique
+  mode                String
+  direction           String
+  sourceType          String
+  sourceId            String
+  sourceNumber        String
+  activeKey           String?                 @unique
+  parentShipmentId    String?
+  franchiseId         String?
+  receiverFranchiseId String?
+  customerId          String?
+  dealerId            String?
+  pickupLocationId    String?
+  pickupSnapshot      Json
+  toName              String
+  toPhone             String
+  toEmail             String
+  toAddress           String
+  toAddress2          String?
+  toCity              String
+  toState             String
+  toPincode           String
+  items               Json
+  declaredValue       Float
+  weightGrams         Int
+  lengthCm            Float
+  breadthCm           Float
+  heightCm            Float
+  paymentMode         String                  @default("PREPAID")
+  bookingMode         String                  @default("MANUAL")
+  courierId           Int?
+  courierName         String?
+  quotedCharge        Float?
+  chargedAmount       Float?
+  etd                 String?
+  providerOrderId     String?
+  providerShipmentId  String?
+  awb                 String?                 @unique
+  status              String                  @default("DRAFT")
+  statusAt            DateTime?
+  statusLabel         String?
+  lastError           String?
+  processingAt        DateTime?
+  pendingAction       String?
+  pickupScheduledAt   DateTime?
+  pickupToken         String?
+  labelUrl            String?
+  manifestUrl         String?
+  trackingUrl         String?
+  ewbNumber           String?
+  ndrReason           String?
+  ndrAttempts         Int                     @default(0)
+  deliveredAt         DateTime?
+  cancelReason        String?
+  cancelledAt         DateTime?
+  cancelledBy         String?
+  stockReturnNotedAt  DateTime?
+  stockReturnNotedBy  String?
+  createdBy           String
+  bookedBy            String?
+  updatedBy           String?
+  lastTrackedAt       DateTime?
+  createdAt           DateTime                @default(now())
+  updatedAt           DateTime                @updatedAt
+  parent              Shipment?               @relation("Returns", fields: [parentShipmentId], references: [id], onDelete: Restrict)
+  returns             Shipment[]              @relation("Returns")
+  pickupLocation      ShippingPickupLocation? @relation(fields: [pickupLocationId], references: [id], onDelete: Restrict)
+  events              ShipmentEvent[]
+
+  @@index([status])
+  @@index([franchiseId, createdAt])
+  @@index([receiverFranchiseId])
+  @@index([sourceType, sourceId])
+}
+
+model ShipmentEvent {
+  id               String   @id @default(uuid())
+  shipmentId       String
+  status           String
+  providerStatusId Int?
+  label            String
+  location         String?
+  remarks          String?
+  occurredAt       DateTime
+  source           String
+  dedupeKey        String
+  createdBy        String?
+  createdAt        DateTime @default(now())
+  shipment         Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@unique([shipmentId, dedupeKey])
+}
+
+model ShippingWebhookEvent {
+  id          String    @id @default(uuid())
+  bodyHash    String    @unique
+  awb         String?
+  payload     Json
+  status      String    @default("RECEIVED")
+  error       String?
+  attempts    Int       @default(0)
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
 }

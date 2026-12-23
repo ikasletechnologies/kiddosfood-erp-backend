@@ -57,6 +57,8 @@ import { WorkflowApprovalsController } from './modules/workflow-approvals/workfl
 import WarehouseRoutes from './modules/warehouse/warehouse.routes';
 import SetupRoutes from './modules/setup/setup.routes';
 import AlertRoutes from './modules/alerts/alert.routes';
+import ShippingRoutes from './modules/shipping/shipping.routes';
+import { webhook as shippingWebhook } from './modules/shipping/webhook';
 import EWayBillRoutes from './modules/eway-bill/ewaybill.routes';
 import AttachmentRoutes from './modules/attachments/attachment.routes';
 import ChatRoutes from './modules/chat/chat.routes';
@@ -92,6 +94,7 @@ app.use('/api/recipe-imports', express.json({ limit: '15mb' }));
 app.use('/api/bulk-import', express.json({ limit: '2mb' }));
 // The signature on a store message covers the exact bytes sent.
 app.use('/api/store', express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as any).rawBody = buf.toString('utf8'); } }));
+app.post('/api/courier/updates', express.json({ limit: '1mb' }), shippingWebhook);
 app.use(express.json());
 
 app.use(requestLog);
@@ -622,6 +625,7 @@ app.use('/api/warehouse', WarehouseRoutes);
 
 // E-Way Bills (GST Rule 138)
 app.use('/api/eway-bills', EWayBillRoutes);
+app.use('/api/shipping', ShippingRoutes);
 
 // File attachments (Sales Order Image / Document, …)
 app.use('/api/attachments', AttachmentRoutes);
