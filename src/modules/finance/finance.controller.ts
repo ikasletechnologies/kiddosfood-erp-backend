@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { FinanceService } from './finance.service';
+import { FinanceService, resolveInvoiceDate } from './finance.service';
 import { gstRegistrations, gstReportFor } from './gst-registration';
 import { IsolationUtil } from '../../utils/isolation.util';
 import { LotPricingError } from '../sales/lot-pricing.service';
@@ -345,6 +345,9 @@ export class FinanceController {
         ...req.body,
         deferFulfillment: req.originalUrl.startsWith('/api/sales/invoices') && !req.body.sourceDeliveryChallanId && !req.body.sourceFranchiseOrderId,
         onlineOrder: undefined, // only the Online Orders screen bills at the store's prices
+        // Only HQ may backdate, as with payments; a branch bill is saved at server time.
+        invoicedAt: isSuperAdmin(user) ? resolveInvoiceDate(req.body.invoiceDate) : undefined,
+        dryRun: undefined, // only the Excel import checks without saving
         franchiseId,
         actor: user,
         createdBy: user?.fullName || user?.email || 'System'

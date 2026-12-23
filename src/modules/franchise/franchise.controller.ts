@@ -229,6 +229,12 @@ export class FranchiseController {
     } catch (error: any) { sendFranchiseError(res, error); }
   }
 
+  static async getWaitingForHq(_req: Request, res: Response) {
+    try {
+      res.json(await ProductRequestService.waitingForHq());
+    } catch (error: any) { sendFranchiseError(res, error); }
+  }
+
   static async createProductRequest(req: Request, res: Response) {
     try {
       const franchiseId = await IsolationUtil.enforceFranchiseMatch((req as any).user, req.body?.franchiseId);

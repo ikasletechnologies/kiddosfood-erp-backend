@@ -12,6 +12,7 @@ import { LotPricingService, scopeWhere } from './lot-pricing.service';
 import { RETURNED_ON_CHALLAN, baseUnitFactor, challanIssueRefs, challanReturnedQty, dispatchedQty, invoiceIssueRefs, salesReturnedQty, StockRef } from './stock-issue.util';
 import { writeAuditLog, AuditActor } from '../../lib/audit-log';
 import { AppError } from '../../middleware/error.middleware';
+import SocketService from '../../lib/socket';
 import { requirePlaceOfSupply, resolvePlaceOfSupply } from '../../utils/gst-tax.util';
 
 // Atomic, collision-safe document numbering. A raw `.count()`-based scheme
@@ -3192,24 +3193,42 @@ export class SalesService {
   }
 
   // Goods a franchise sends back to HQ also leave the franchise's own stock,
-  // when they had been received there through its franchise order.
+  // when they had been received there through its franchise order or a challan.
   private static async _takeReturnFromBranch(tx: any, returnOrder: any, userId: string) {
     if (!returnOrder.posOrderId) return;
     const sale = await tx.order.findUnique({ where: { id: returnOrder.posOrderId }, select: { partyType: true, partyId: true, sourceQuotationId: true } });
-    if (sale?.partyType !== 'FRANCHISE' || !sale.partyId || !sale.sourceQuotationId) return;
+    if (sale?.partyType !== 'FRANCHISE' || !sale.partyId) return;
+    const challans = await tx.deliveryChallan.findMany({ where: { sourceInvoiceId: returnOrder.posOrderId }, select: { id: true } });
+    const receipts: StockRef[] = [
+      ...(sale.sourceQuotationId ? [{ referenceType: 'FRANCHISE_ORDER', referenceId: sale.sourceQuotationId }] : []),
+      ...challans.map((c: any) => ({ referenceType: 'DELIVERY_CHALLAN', referenceId: c.id })),
+    ];
     for (const item of returnOrder.items) {
       if (item.costProvenance === RETURNED_ON_CHALLAN || !item.productId) continue;
-      const product = await tx.product.findUnique({ where: { id: item.productId }, select: { sku: true } });
-      const branchItem = product?.sku ? await tx.inventoryItem.findFirst({ where: { sku: product.sku, franchiseId: sale.partyId } }) : null;
-      if (!branchItem || !(await tx.stockMovement.count({ where: { itemId: branchItem.id, referenceType: 'FRANCHISE_ORDER', referenceId: sale.sourceQuotationId, quantity: { gt: 0 } } }))) continue;
-      if (branchItem.currentStock + 0.0001 < item.quantity) {
-        throw new Error(`The franchise holds only ${branchItem.currentStock} of ${item.productName}, so ${item.quantity} cannot come back from it.`);
-      }
-      await InventoryService.stockOut({
-        itemId: branchItem.id, quantity: item.quantity, type: 'RETURN_OUT', referenceType: 'SALES_RETURN', referenceId: returnOrder.id,
-        note: `Returned to HQ on ${returnOrder.returnNumber}`, userId,
-      }, tx);
+      await SalesService._takeFromBranch(tx, {
+        branchId: sale.partyId, productId: item.productId, productName: item.productName, quantity: item.quantity, receipts,
+        referenceType: 'SALES_RETURN', referenceId: returnOrder.id, note: `Returned to HQ on ${returnOrder.returnNumber}`, userId,
+      });
     }
+  }
+
+  /** Takes goods that go back to HQ out of the branch's stock, if the branch had received them on one of `receipts`. */
+  private static async _takeFromBranch(tx: any, data: {
+    branchId: string; productId: string; productName: string; quantity: number; receipts: StockRef[]; receivedBefore?: Date;
+    referenceType: string; referenceId: string; note: string; userId: string;
+  }) {
+    if (!data.receipts.length) return;
+    const product = await tx.product.findUnique({ where: { id: data.productId }, select: { sku: true } });
+    const branchItem = product?.sku ? await tx.inventoryItem.findFirst({ where: { sku: product.sku, franchiseId: data.branchId } }) : null;
+    if (!branchItem || !(await tx.stockMovement.count({
+      where: { itemId: branchItem.id, quantity: { gt: 0 }, OR: data.receipts, ...(data.receivedBefore ? { createdAt: { lte: data.receivedBefore } } : {}) },
+    }))) return;
+    if (branchItem.currentStock + 0.0001 < data.quantity) {
+      throw new AppError(`The franchise holds only ${branchItem.currentStock} of ${data.productName}, so ${data.quantity} cannot come back from it.`, 400);
+    }
+    await InventoryService.stockOut({
+      itemId: branchItem.id, quantity: data.quantity, type: 'RETURN_OUT', referenceType: data.referenceType, referenceId: data.referenceId, note: data.note, userId: data.userId,
+    }, tx);
   }
 
   private static async _recallForRefs(tx: any, refs: StockRef[], inventoryItemId: string) {
@@ -4001,7 +4020,7 @@ export class SalesService {
     const { computed, subTotal, taxAmount, totalAmount } = calculateTotals(pricedDcItems);
 
     try {
-      return await prisma.$transaction(async (tx) => {
+      const created = await prisma.$transaction(async (tx) => {
         const challanNumber = await nextDocumentNumber(tx, 'DC', 'DC');
 
         const newChallan = await tx.deliveryChallan.create({
@@ -4051,6 +4070,8 @@ export class SalesService {
 
         return newChallan;
       });
+      if (created.status === 'IN_TRANSIT') await SalesService.announceChallan(created);
+      return created;
     } catch (err: any) {
       if (data.idempotencyKey && err?.code === 'P2002') {
         const winner = await prisma.deliveryChallan.findUnique({ where: { idempotencyKey: data.idempotencyKey }, include: { customer: true, dealer: true, items: true } });
@@ -4117,7 +4138,8 @@ export class SalesService {
       priced = calculateTotals(pricedItems);
     }
 
-    return prisma.$transaction(async (tx) => {
+    let moved = false;
+    const saved = await prisma.$transaction(async (tx) => {
       // One change at a time per challan, so its stock moves only once.
       await tx.$queryRaw`SELECT id FROM "DeliveryChallan" WHERE id = ${id} FOR UPDATE`;
       const currentChallan = await tx.deliveryChallan.findUnique({ where: { id }, include: { items: true } });
@@ -4208,14 +4230,17 @@ export class SalesService {
       // A Delivery Challan is a dispatch document; stock deduction occurs when converted to Sale Invoice.
       if (currentStatus === 'DRAFT' && updated.status === 'IN_TRANSIT' && ((data as any).deductStockOnDispatch || (updated.sourceInvoiceId && await InvoiceFulfilmentService.isDeferred(tx, updated.sourceInvoiceId)))) {
         await SalesService.dispatchChallanStock(updated, userId, tx);
-      } else if (currentStatus === 'IN_TRANSIT' && updated.status === 'CLOSED' && (data as any).receiveStockOnDelivered) {
+      } else if (currentStatus === 'IN_TRANSIT' && updated.status === 'CLOSED') {
         await SalesService.receiveChallanStock(updated, userId, tx);
       } else if (currentStatus === 'IN_TRANSIT' && updated.status === 'CANCELLED' && await SalesService.challanMovedStock(tx, updated.id)) {
         await SalesService.reverseChallanStock(updated, userId, tx);
       }
 
+      moved = updated.status !== currentStatus;
       return updated;
     }, { timeout: 20000 });
+    if (moved && saved) await SalesService.announceChallan(saved);
+    return saved;
   }
 
   // Hard delete — DRAFT challans only. A draft has moved no stock and has no
@@ -4243,7 +4268,8 @@ export class SalesService {
   // challan, and a repeat click is a safe no-op (already CLOSED -> return
   // as-is) rather than a second stock receipt.
   static async markChallanDelivered(id: string, data: { receivedBy?: string; deliveredAt?: string; podReference?: string }, userId: string = 'system') {
-    return prisma.$transaction(async (tx) => {
+    let delivered = false;
+    const saved = await prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "DeliveryChallan" WHERE id = ${id} FOR UPDATE`;
       const currentChallan = await tx.deliveryChallan.findUnique({ where: { id }, include: { items: true } });
       if (!currentChallan) throw new Error('Delivery challan not found');
@@ -4267,11 +4293,52 @@ export class SalesService {
         include: { customer: true, dealer: true, items: true }
       });
 
-      if ((data as any).receiveStockOnDelivered) {
-        await SalesService.receiveChallanStock(updated, userId, tx);
-      }
+      await SalesService.receiveChallanStock(updated, userId, tx);
+      delivered = true;
       return updated;
     }, { timeout: 20000 });
+    if (delivered && saved) await SalesService.announceChallan(saved);
+    return saved;
+  }
+
+  /** Challans that took goods out of stock for a franchise: on the way, and the latest ones it received. */
+  static async getIncomingChallans(franchiseId?: string) {
+    const find = (status: string[], take?: number) => prisma.deliveryChallan.findMany({
+      where: { franchiseId: franchiseId || { not: null }, status: { in: status } },
+      include: { items: true }, orderBy: { updatedAt: 'desc' }, take,
+    });
+    const challans = [...await find(['IN_TRANSIT', 'OPEN']), ...await find(['CLOSED'], 30)];
+    // A challan of a franchise order moved nothing itself: that order is received instead.
+    const issued = new Set((await prisma.stockMovement.findMany({
+      where: { referenceType: { in: ['DELIVERY_CHALLAN', 'INVOICE_FULFILMENT'] }, referenceId: { in: challans.map(c => c.id) }, quantity: { lt: 0 } },
+      distinct: ['referenceId'], select: { referenceId: true },
+    })).map(m => m.referenceId));
+    const list = challans.filter(c => issued.has(c.id));
+    const [branches, invoices] = await Promise.all([
+      prisma.franchise.findMany({ where: { id: { in: list.map(c => c.franchiseId!) } }, select: { id: true, name: true } }),
+      prisma.order.findMany({ where: { id: { in: list.flatMap(c => c.sourceInvoiceId || []) } }, select: { id: true, invoiceNum: true } }),
+    ]);
+    return list.map(c => ({
+      id: c.id, challanNumber: c.challanNumber, franchiseId: c.franchiseId, status: c.status === 'OPEN' ? 'IN_TRANSIT' : c.status,
+      challanDate: c.challanDate, updatedAt: c.updatedAt, totalAmount: c.totalAmount,
+      franchise: branches.find(b => b.id === c.franchiseId) || null,
+      invoiceNum: invoices.find(o => o.id === c.sourceInvoiceId)?.invoiceNum || null,
+      items: c.items.map(i => ({ productName: i.productName, quantity: i.quantity, unit: i.unit })),
+    }));
+  }
+
+  /** Tells HQ and the franchise that goods left for it, or arrived. Never fails the save. */
+  private static async announceChallan(challan: any) {
+    if (!challan.franchiseId || !['IN_TRANSIT', 'CLOSED'].includes(challan.status)) return;
+    try {
+      if (!(await SalesService.challanMovedStock(prisma, challan.id))) return;
+      const franchise = await prisma.franchise.findUnique({ where: { id: challan.franchiseId }, select: { id: true, name: true } });
+      SocketService.notify('franchise-challan-updated', challan.franchiseId, {
+        id: challan.id, challanNumber: challan.challanNumber, status: challan.status, franchiseId: challan.franchiseId, franchise,
+      });
+    } catch (err) {
+      console.error('[Socket] Failed to emit franchise-challan-updated', err);
+    }
   }
 
   // Transit Stock — deliberately not its own table (see schema comment):
@@ -4625,6 +4692,16 @@ export class SalesService {
         const sourceItem = await tx.inventoryItem.findFirst({ where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) } });
         if (!sourceItem) continue;
         const baseQty = item.quantity * await baseUnitFactor(tx, sourceItem.id, item.unit);
+
+        // Raised after the branch took the goods in: they leave its stock now.
+        // (Raised before, they were never added to it — see receiveChallanStock.)
+        if (ret.challan.franchiseId) {
+          await SalesService._takeFromBranch(tx, {
+            branchId: ret.challan.franchiseId, productId: item.productId, productName: item.productName, quantity: baseQty,
+            receipts: [{ referenceType: 'DELIVERY_CHALLAN', referenceId: ret.challanId }], receivedBefore: ret.createdAt,
+            referenceType: 'DELIVERY_CHALLAN_RETURN', referenceId: ret.id, note: `Returned on ${ret.returnNumber} (DC ${ret.challan.challanNumber})`, userId,
+          });
+        }
 
         // This challan has not been invoiced, so its goods were never taken
         // out of stock. Good ones need no entry; unusable ones are written off.
@@ -5101,61 +5178,49 @@ export class SalesService {
     })) > 0;
   }
 
+  /** Adds the goods HQ issued on this challan to the franchise's stock, as the same lots. Runs once, when it is delivered. */
   private static async receiveChallanStock(challan: any, userId: string, tx: any = prisma) {
-    if (!challan.franchiseId) return; // if sent to customer/dealer directly, no receipt stock to handle (see section 21)
+    if (!challan.franchiseId) return; // sent to a customer or dealer: nothing to receive
+    // Nothing left stock on this challan: its goods move with the franchise
+    // order, or with the sale it is still to be converted to.
+    if (!(await SalesService.challanMovedStock(tx, challan.id))) return;
 
+    const { branchStockItem } = await import('../franchise/franchise-order.service');
     const targetScopeId = await FranchiseService.toInventoryScopeId(tx, challan.franchiseId);
+    const branch = await tx.franchise.findUnique({ where: { id: challan.franchiseId }, select: { primaryWarehouseId: true } });
     const sourceId = challan.sourceFranchiseId || (await FranchiseService.getHqFranchiseOrNull(tx))?.id;
-    const receipts = new Map<string, { sourceItem: any | null; targetItem: any; quantity: number }>();
+    // Already on their way back, so the branch does not get them.
+    const returned = await tx.deliveryChallanReturnItem.findMany({ where: { return: { challanId: challan.id } }, select: { challanItemId: true, quantity: true } });
+    const receipts = new Map<string, { sourceItem: any; targetItem: any; quantity: number }>();
     for (const item of challan.items) {
-      if (!item.productId) continue;
+      const quantity = item.quantity - returned.filter((r: any) => r.challanItemId === item.id).reduce((sum: number, r: any) => sum + r.quantity, 0);
+      if (!item.productId || !(quantity > 0.0001)) continue;
       const product = await tx.product.findUnique({ where: { id: item.productId } });
       if (!product || !product.sku) continue;
-
-      const sourceItem = sourceId ? await tx.inventoryItem.findFirst({
-        where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) }
-      }) : null;
-
-      let targetItem = await tx.inventoryItem.findFirst({
-        where: { franchiseId: targetScopeId, sku: product.sku }
-      });
-
-      if (!targetItem) {
-        targetItem = await tx.inventoryItem.create({
-          data: {
-            franchiseId: targetScopeId,
-            sku: product.sku,
-            name: product.name,
-            unit: sourceItem?.unit || item.unit || 'NONE',
-            category: 'FINISHED_GOOD',
-            currentStock: 0,
-            minimumStock: 0
-          }
-        });
-      }
+      const sourceItem = sourceId ? await tx.inventoryItem.findFirst({ where: { sku: product.sku, ...(await scopeWhere(tx, sourceId)) } }) : null;
+      if (!sourceItem) continue;
+      const targetItem = await branchStockItem(tx, targetScopeId as string, product, sourceItem, item.rate || 0);
 
       // Counted in the sender's stock unit, as the goods left.
-      const { requiredBaseQty } = await InventoryService.convertUnitToBase((sourceItem || targetItem).id, item.unit || 'NONE', item.quantity, tx);
+      const { requiredBaseQty } = await InventoryService.convertUnitToBase(sourceItem.id, item.unit || 'NONE', quantity, tx);
       const receipt = receipts.get(targetItem.id);
       receipts.set(targetItem.id, { sourceItem, targetItem, quantity: (receipt?.quantity || 0) + requiredBaseQty });
     }
 
-    for (const receipt of receipts.values()) {
-      const issued = receipt.sourceItem ? await InventoryService.issuedLots(tx, receipt.sourceItem.id, 'DELIVERY_CHALLAN', challan.id) : [];
-      if (issued.length) {
-        await InventoryService.receiveIssuedLots(tx, {
-          toItemId: receipt.targetItem.id,
-          fromItemId: receipt.sourceItem.id,
-          quantity: receipt.quantity,
-          type: 'TRANSFER_IN',
-          referenceType: 'DELIVERY_CHALLAN',
-          referenceId: challan.id,
-          note: `Received DC ${challan.challanNumber}`,
-          userId,
-        });
-      } else {
-        await InventoryService.stockIn({ itemId: receipt.targetItem.id, quantity: receipt.quantity, referenceType: 'DELIVERY_CHALLAN', referenceId: challan.id, note: `Received DC ${challan.challanNumber}`, userId }, tx as any);
-      }
+    for (const { sourceItem, targetItem, quantity } of receipts.values()) {
+      const onInvoice = await tx.stockMovement.count({ where: { itemId: sourceItem.id, referenceType: 'INVOICE_FULFILMENT', referenceId: challan.id, quantity: { lt: 0 } } });
+      await InventoryService.receiveIssuedLots(tx, {
+        toItemId: targetItem.id,
+        fromItemId: sourceItem.id,
+        quantity,
+        type: 'TRANSFER_IN',
+        issueType: onInvoice ? 'INVOICE_FULFILMENT' : 'DELIVERY_CHALLAN',
+        referenceType: 'DELIVERY_CHALLAN',
+        referenceId: challan.id,
+        warehouseId: branch?.primaryWarehouseId || undefined,
+        note: `Received DC ${challan.challanNumber}`,
+        userId,
+      });
     }
   }
 

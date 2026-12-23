@@ -1,6 +1,7 @@
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { FranchiseOrderService } from './franchise-order.service';
+import SocketService from '../../lib/socket';
 
 interface RequestLine {
   productId: string;
@@ -43,6 +44,35 @@ export class ProductRequestService {
     });
   }
 
+  /** Presents a changed request and tells HQ and its branch. A failed message never fails the save. */
+  private static async announce(step: 'created' | 'approved' | 'rejected' | 'cancelled', row: any) {
+    const [request] = await this.present([row]);
+    try {
+      const { id, franchiseId, requestNumber, status, products, rejectionReason, franchise } = request;
+      SocketService.notify(`product-request:${step}`, franchiseId, { id, franchiseId, requestNumber, status, products, rejectionReason, franchise: { id: franchiseId, name: franchise?.name } });
+    } catch (error) {
+      console.error(`[Socket] Failed to emit product-request:${step}`, error);
+    }
+    return request;
+  }
+
+  /** What the branches asked for and HQ has not decided yet: open requests, and product orders to approve. */
+  static async waitingForHq() {
+    const requestWhere = { requestType: 'PRODUCT_REQUEST', status: 'PENDING' };
+    const newest = { orderBy: { createdAt: 'desc' as const }, take: 5 };
+    const [requests, orders, requestRows, orderRows] = await Promise.all([
+      prisma.franchiseRequest.count({ where: requestWhere }),
+      prisma.franchiseOrder.count({ where: { status: 'PENDING' } }),
+      prisma.franchiseRequest.findMany({ where: requestWhere, include: { franchise: { select: { name: true } } }, ...newest }),
+      prisma.franchiseOrder.findMany({ where: { status: 'PENDING' }, include: { franchise: { select: { name: true } }, items: { include: { product: { select: { name: true } } } } }, ...newest }),
+    ]);
+    const latest = [
+      ...(await this.present(requestRows)).map(r => ({ kind: 'REQUEST', id: r.id, number: r.requestNumber, franchise: r.franchise.name, createdAt: r.createdAt, items: r.products.map((p: RequestLine) => ({ name: p.productName, quantity: p.requestedQuantity })) })),
+      ...orderRows.map(o => ({ kind: 'ORDER', id: o.id, number: o.orderNumber, franchise: o.franchise.name, createdAt: o.createdAt, items: o.items.map(i => ({ name: i.product.name, quantity: i.quantity })) })),
+    ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, 5);
+    return { requests, orders, latest };
+  }
+
   static async list(where: any) {
     const rows = await prisma.franchiseRequest.findMany({ where: { ...where, requestType: 'PRODUCT_REQUEST' }, include: { franchise: true }, orderBy: { createdAt: 'desc' } });
     return this.present(rows);
@@ -69,7 +99,7 @@ export class ProductRequestService {
       data: { franchiseId, requestType: 'PRODUCT_REQUEST', status: 'PENDING', details: { products, requestNotes: text(body.requestNotes ?? body.notes), requiredByDate } as any },
       include: { franchise: true },
     });
-    return (await this.present([row]))[0];
+    return this.announce('created', row);
   }
 
   private static async load(id: string) {
@@ -105,7 +135,7 @@ export class ProductRequestService {
         idempotencyKey: `product-request-${id}`, userId: 'product-request',
       });
       const saved = await prisma.franchiseRequest.update({ where: { id }, data: { details: { ...details, products, orderId: order.id } }, include: { franchise: true } });
-      return (await this.present([saved]))[0];
+      return await this.announce('approved', saved);
     } catch (error: any) {
       await prisma.franchiseRequest.update({ where: { id }, data: { status: 'PENDING', adminResponse: null, managedById: null } });
       throw error instanceof AppError ? error : new AppError(error.message, 400);
@@ -116,14 +146,14 @@ export class ProductRequestService {
     await this.load(id);
     if (!text(reason)) throw new AppError('Give a reason for rejecting the request', 400);
     await this.claim(id, { status: 'REJECTED', adminResponse: text(reason), managedById: userId });
-    return (await this.present([await this.load(id)]))[0];
+    return this.announce('rejected', await this.load(id));
   }
 
   static async cancel(id: string, franchiseId: string | null, reason: unknown) {
     const row = await this.load(id);
     if (franchiseId && row.franchiseId !== franchiseId) throw new AppError('Request not found', 404);
     await this.claim(id, { status: 'CANCELLED', adminResponse: text(reason) });
-    return (await this.present([await this.load(id)]))[0];
+    return this.announce('cancelled', await this.load(id));
   }
 
   /** The generic update the screens fall back to: only a decision is possible here. */

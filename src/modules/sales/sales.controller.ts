@@ -437,6 +437,14 @@ export class SalesController {
   }
 
   // Prefill for "Create Delivery Challan" from a Sale Invoice (Order id).
+  static async getIncomingChallans(req: Request, res: Response) {
+    try {
+      res.json(await SalesService.getIncomingChallans(SalesController.branchScope(req)));
+    } catch (error) {
+      res.status(500).json({ error: (error as Error).message });
+    }
+  }
+
   static async getDeliveryChallanPrefill(req: Request, res: Response) {
     try {
       const prefill = await SalesService.getDeliveryChallanPrefillFromInvoice(req.params.orderId, (req as any).user);

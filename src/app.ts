@@ -26,6 +26,7 @@ import { AuditController } from './modules/audit/audit.controller';
 import { OrderController } from './modules/pos/order.controller';
 import { RecipeController } from './modules/recipes/recipe.controller';
 import { RecipeImportController } from './modules/recipes/recipe-import.controller';
+import { BulkImportController } from './modules/bulk-import/bulk-import.controller';
 import { LogisticsController } from './modules/logistics/logistics.controller';
 import { KDSController } from './modules/kds/kds.controller';
 import { CustomerController } from './modules/customers/customer.controller';
@@ -66,6 +67,7 @@ import bcrypt from 'bcryptjs';
 import prisma from './lib/prisma';
 import { limitFailures } from './middleware/attempt-limit.middleware';
 import { allowedOrigins } from './lib/allowed-origins';
+import { InvoiceEditService } from './modules/sales/invoice-edit.service';
 import { fromBody, ownFranchiseOnly, ownParty, ownPurchaseRefs, owns, reportBranch } from './middleware/branch-scope.middleware';
 
 console.log('📦 BACKEND APP INITIALIZING...');
@@ -87,6 +89,7 @@ app.use('/api/attachments', express.json({ limit: '8mb' }));
 app.use('/api/franchise', express.json({limit:Math.max(8*1024*1024,documentJsonLimit)}));
 // Word recipe import: a .docx of up to 10 MB, base64-encoded.
 app.use('/api/recipe-imports', express.json({ limit: '15mb' }));
+app.use('/api/bulk-import', express.json({ limit: '2mb' }));
 // The signature on a store message covers the exact bytes sent.
 app.use('/api/store', express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as any).rawBody = buf.toString('utf8'); } }));
 app.use(express.json());
@@ -234,6 +237,9 @@ app.post('/api/recipes/:id/cost', authenticate, authorizeRole(['SUPER_ADMIN']), 
 app.get('/api/recipes/:id/formulations', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeController.getFormulations);
 app.post('/api/recipes/:id/formulations', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeController.saveFormulation);
 app.post('/api/recipes/:id/products', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeController.linkProducts);
+// Excel/CSV import; `dryRun` (the default) only checks the file.
+app.post('/api/bulk-import/sales-invoices', authenticate, authorizeRole(['SUPER_ADMIN']), BulkImportController.salesInvoices);
+app.post('/api/bulk-import/recipes', authenticate, authorizeRole(['SUPER_ADMIN']), BulkImportController.recipes);
 // Word recipe import (review before anything is saved).
 app.get('/api/recipe-imports', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeImportController.list);
 app.post('/api/recipe-imports', authenticate, authorizeRole(['SUPER_ADMIN']), RecipeImportController.upload);
@@ -538,6 +544,7 @@ app.post('/api/franchise/fulfill', authenticate, authorizeRole(['SUPER_ADMIN']),
 app.get('/api/franchise/transfers', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getAllTransfers);
 app.patch('/api/franchise/transfers/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.updateTransferStatus);
 app.use('/api/franchise/:id/documents', FranchiseDocumentRoutes);
+app.get('/api/franchise/waiting-for-hq', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.getWaitingForHq);
 app.get('/api/franchise/product-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getProductRequests);
 app.get('/api/franchise/:id/photo', authenticate, authorizeRole(['SUPER_ADMIN','FRANCHISE_ADMIN']), FranchiseController.getPhoto);
 app.get('/api/franchise/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getOne);
@@ -762,6 +769,16 @@ app.post('/api/sales/invoices/:id/dispatch-selected', authenticate, authorizeRol
   catch (e: any) { res.status(400).json({ error: e.message }); }
 });
 app.post('/api/sales/invoices', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), ownParty, FinanceController.createInvoice);
+// Editing a saved invoice (the branch check is in the service).
+app.get('/api/sales/invoices/:id/edit', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res, next) => {
+  try { res.json(await InvoiceEditService.forEdit(req.params.id, (req as any).user)); } catch (error) { next(error); }
+});
+app.post('/api/sales/invoices/:id/edit-preview', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res, next) => {
+  try { res.json(await InvoiceEditService.edit(req.params.id, req.body, (req as any).user, true)); } catch (error) { next(error); }
+});
+app.put('/api/sales/invoices/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res, next) => {
+  try { res.json(await InvoiceEditService.edit(req.params.id, req.body, (req as any).user)); } catch (error) { next(error); }
+});
 app.post('/api/sales/invoices/:id/cancel', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FinanceController.cancelInvoice);
 
 app.get('/api/sales/returns', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getReturnOrders);
@@ -781,6 +798,7 @@ app.delete('/api/sales/delivery-challans/:id', authenticate, authorizeRole(['SUP
 app.post('/api/sales/delivery-challans/:id/deliver', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.markDeliveryChallanDelivered);
 app.post('/api/sales/delivery-challans/:id/convert-to-sale', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.convertDeliveryChallanToSale);
 
+app.get('/api/sales/incoming-challans', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getIncomingChallans);
 app.get('/api/sales/transit-stock', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getTransitStock);
 app.get('/api/sales/dispatch-tracking', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), SalesController.getDispatchTracking);
 

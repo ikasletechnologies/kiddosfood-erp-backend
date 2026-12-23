@@ -374,7 +374,29 @@ export function resolvePaymentDate(value: unknown): Date | undefined {
   return d;
 }
 
+/**
+ * Invoice Date (yyyy-mm-dd, India) → the moment to save it at. Today or blank →
+ * undefined, meaning now. Same limits as a backdated payment. The end of the day
+ * is used so that the oldest allowed day is allowed for the whole of today.
+ */
+export function resolveInvoiceDate(value: unknown): Date | undefined {
+  const raw = String(value ?? '').trim();
+  if (!raw) return undefined;
+  const day = (d: Date) => new Date(d.getTime() + 330 * 60_000).toISOString().slice(0, 10);
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(raw) ? new Date(`${raw}T23:59:00+05:30`) : new Date(NaN);
+  if (isNaN(date.getTime()) || day(date) !== raw) throw new AppError(`Invoice Date "${raw}" is not a valid date. Use DD/MM/YYYY.`, 400);
+  const today = day(new Date());
+  if (raw > today) throw new AppError('Invoice Date cannot be in the future.', 400);
+  if (raw === today) return undefined;
+  try { return resolvePaymentDate(date); } catch (e: any) { throw new AppError(e.message.replace('Payment date', 'Invoice Date'), 400); }
+}
+
 const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+
+/** Carries a checked, unsaved invoice out of its rolled-back transaction. */
+class DryRunResult extends Error {
+  constructor(readonly invoice: any) { super('dry run'); Object.setPrototypeOf(this, new.target.prototype); }
+}
 
 /** How money moves on an account of this type (BANK is an account type, not a payment mode). */
 const modeOfAccount = (type: string): any => (type === 'BANK' ? 'BANK_TRANSFER' : type);
@@ -2617,6 +2639,10 @@ export class FinanceService {
   }
 
   static async createInvoice(data: {
+    /** Past date of the invoice; the invoice, its ledger entry and receipt all carry it. */
+    invoicedAt?: Date;
+    /** Runs every check and total, then saves nothing. */
+    dryRun?: boolean;
     deferFulfillment?: boolean;
     pendingAllocationConfirmed?: boolean;
     franchiseId: string;
@@ -2631,6 +2657,8 @@ export class FinanceService {
       unit?: string;
       rate?: number;
       price?: number;
+      /** Refuse the line when the price master says otherwise. */
+      expectedRate?: number;
       gst?: number;
       taxPercent?: number;
       discount?: number;
@@ -2681,6 +2709,7 @@ export class FinanceService {
     try {
       return await this.postInvoice(data, submissionId);
     } catch (error) {
+      if (error instanceof DryRunResult) return error.invoice;
       // A parallel copy of this same Save may have won; return its invoice.
       const winner = await findSubmitted();
       if (winner) return winner;
@@ -3047,6 +3076,9 @@ export class FinanceService {
             assertChannelPrice(priceChannel, rate, product.name);
             assertBillablePrice(product, rate);
           }
+          if (item.expectedRate !== undefined && Math.abs(item.expectedRate - rate) > 0.01) {
+            throw new AppError(`Price of "${product.name}" (${product.sku}) is ₹${item.expectedRate} in the file but ₹${rate} in Set Price.`, 400);
+          }
           if (priceChannel === 'CUSTOMER') {
             autoDiscountType = inv?.discountType || product?.discountType || 'PERCENT';
             autoDiscountValue = Number(inv?.discountValue ?? product?.discountValue ?? 0);
@@ -3116,15 +3148,16 @@ export class FinanceService {
       // applies to its manualDiscount, closing the equivalent hole here.
       totalDiscount = Math.max(0, Math.min(totalDiscount, subTotal + totalTax));
       const totalAmount = Math.max(0, subTotal + totalTax - totalDiscount + deliveryCharge);
-      const year = new Date().getFullYear();
+      const year = (data.invoicedAt ?? new Date()).getFullYear();
       // Atomic sequence (same NumberSequence pattern as payment/GRN numbers)
       // instead of COUNT()-based generation, which two invoices saved in the
       // same window could both read before either commits and land on the
       // identical number — Order.invoiceNum is DB-unique, so that used to
       // fail the second save outright rather than silently duplicate it.
-      const seq = await this.nextPaymentSequence(tx, `INV_${year}`);
-      // The invoice screen sends the typed number as `invoiceNum`.
+      // The invoice screen sends the typed number as `invoiceNum`. It uses up no
+      // number of the series, which must stay without gaps.
       const typedNumber = String(data.invoiceNumber || (data as any).invoiceNum || '').trim();
+      const seq = typedNumber ? 0 : await this.nextPaymentSequence(tx, `INV_${year}`);
       if (typedNumber && await tx.order.findUnique({ where: { invoiceNum: typedNumber }, select: { id: true } })) {
         throw new AppError(`Invoice number ${typedNumber} is already used. Enter another number or leave it empty.`, 409);
       }
@@ -3175,6 +3208,7 @@ export class FinanceService {
       const order = await tx.order.create({
         data: {
           ...(submissionId ? { id: submissionId } : {}),
+          ...(data.invoicedAt ? { createdAt: data.invoicedAt } : {}),
           invoiceNum,
           sourceQuotationId: data.sourceFranchiseOrderId || (data as any).sourceQuotationId || null,
           partyType: (data.partyType || 'CUSTOMER') as any,
@@ -3201,6 +3235,7 @@ export class FinanceService {
       const invoice = await tx.invoice.create({
         data: {
           orderId: order.id,
+          ...(data.invoicedAt ? { createdAt: data.invoicedAt } : {}),
           totalAmount: subTotal - totalDiscount,
           taxAmount: totalTax,
           finalAmount,
@@ -3211,6 +3246,14 @@ export class FinanceService {
           notes: data.notes || null,
         }
       });
+
+      if (data.invoicedAt) {
+        await writeAuditLog(tx, {
+          module: 'FINANCE', action: 'INVOICE_BACKDATED', recordId: invoice.id,
+          newValue: { invoiceNum, finalAmount, invoiceDate: data.invoicedAt.toISOString() },
+          actor: data.actor ? { userId: data.actor.userId, role: data.actor.role, franchiseId: data.actor.franchiseId ?? null } : { label: data.createdBy || null },
+        });
+      }
 
       if (online) {
         await tx.onlineOrder.update({
@@ -3329,6 +3372,7 @@ export class FinanceService {
           sourceModule: 'POS',
           linkedDocType: 'INVOICE',
           linkedDocId: invoice.id,
+          createdAt: data.invoicedAt,
           createdBy: data.createdBy || 'SYSTEM'
         });
       }
@@ -3356,7 +3400,8 @@ export class FinanceService {
             paymentMode: ledgerPaymentMode,
             referenceType: 'SALE',
             referenceId: order.id,
-            note: `Tax Invoice Created — Invoice #${invoiceNum}`
+            note: `Tax Invoice Created — Invoice #${invoiceNum}`,
+            ...(data.invoicedAt ? { createdAt: data.invoicedAt } : {})
           }
         });
 
@@ -3398,6 +3443,9 @@ export class FinanceService {
         where: { id: order.id },
         data: { inventory_deducted: !deferred }
       });
+
+      // Thrown inside the transaction, so everything above is undone.
+      if (data.dryRun) throw new DryRunResult({ ...invoice, order });
 
       return {
         ...invoice,

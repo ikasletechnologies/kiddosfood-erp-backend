@@ -266,7 +266,7 @@ export function assertFranchiseOrderTransition(
 // prices, with the price the branch paid as its cost. A record an earlier
 // receipt created without those (no HSN, no selling price) is completed here;
 // values the branch set itself are never replaced.
-async function branchStockItem(tx: any, franchiseId: string, product: any, hqItem: any, paidPrice: number) {
+export async function branchStockItem(tx: any, franchiseId: string, product: any, hqItem: any, paidPrice: number) {
   // Match by SKU alone when the product has one (name matching collapsed
   // distinct weight variants onto one row).
   const existing = product.sku
@@ -539,7 +539,8 @@ export class FranchiseOrderService {
 
       // 5. Real-time Notification
       try {
-        SocketService.notify('new-franchise-order', order.franchiseId, order);
+        // An approved product request becomes an order: HQ already knows about it.
+        SocketService.notify('new-franchise-order', order.franchiseId, { ...order, fromRequest: data.userId === 'product-request' });
       } catch (err) {
         console.error('[Socket] Failed to emit new-franchise-order', err);
       }
