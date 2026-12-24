@@ -207,12 +207,12 @@ test('3. warehouse assignBin validates quantity, ownership, batch, unbinned stoc
       data: { inventoryItemId: itemB.id, batchNumber: `BB-${uid()}`, initialQty: 10, currentQty: 10, warehouseId: whB.id, status: 'APPROVED' },
     });
 
-    // Unbinned stock in whA = 10; plus a warehouseId: null movement of 50 which must NOT count toward whA unbinned stock
+    // Unbinned stock in whA = 10: 60 came in, and 50 left on a movement that names no warehouse (it counts for the owner's main warehouse)
     await prisma.stockMovement.create({
-      data: { itemId: itemA.id, movementType: 'PURCHASE_IN', quantity: 10, baseQty: 10, warehouseId: whA.id, batchId: batchA.id, binId: null },
+      data: { itemId: itemA.id, movementType: 'PURCHASE_IN', quantity: 60, baseQty: 60, warehouseId: whA.id, batchId: batchA.id, binId: null },
     });
     await prisma.stockMovement.create({
-      data: { itemId: itemA.id, movementType: 'PURCHASE_IN', quantity: 50, baseQty: 50, warehouseId: null, batchId: batchA.id, binId: null },
+      data: { itemId: itemA.id, movementType: 'SALES_OUT', quantity: -50, baseQty: -50, warehouseId: null, batchId: batchA.id, binId: null },
     });
     await prisma.stockMovement.create({
       data: { itemId: itemHQNull.id, movementType: 'PURCHASE_IN', quantity: 10, baseQty: 10, warehouseId: whHQ.id, binId: null },
@@ -267,7 +267,7 @@ test('3. warehouse assignBin validates quantity, ownership, batch, unbinned stoc
     });
     assert.equal(wrongBatch.status, 400);
 
-    // Exceeding unbinned stock (10, ignoring the 50 with warehouseId: null) -> 400 with exact message
+    // Exceeding unbinned stock (10, after the 50 that left with warehouseId: null) -> 400 with exact message
     const overRes = await api('POST', `/api/warehouse/${whA.id}/assign-bin`, faA, {
       itemId: itemA.id,
       batchId: batchA.id,

@@ -31,6 +31,22 @@ export class WarehouseService {
     return warehouse;
   }
 
+  /**
+   * Movements that belong to a warehouse. Sales, transfers and adjustments often
+   * name no warehouse: those count for the main warehouse of the item's owner,
+   * the same rule as InventoryService.computeWarehouseStock.
+   */
+  private static async movementsOf(tx: any, warehouseId: string): Promise<Prisma.StockMovementWhereInput> {
+    const owners: { id: string; isHQ: boolean }[] = await tx.franchise.findMany({ where: { primaryWarehouseId: warehouseId }, select: { id: true, isHQ: true } });
+    if (!owners.length) return { warehouseId };
+    return {
+      OR: [
+        { warehouseId },
+        { warehouseId: null, item: { OR: [{ franchiseId: { in: owners.map(o => o.id) } }, ...(owners.some(o => o.isHQ) ? [{ franchiseId: null }] : [])] } },
+      ],
+    };
+  }
+
   private static async binBalance(tx: any, binId: string) {
     const movements = await tx.stockMovement.findMany({ where: { binId }, select: { quantity: true, baseQty: true } });
     return movements.reduce((sum: number, movement: any) => sum + (movement.baseQty ?? movement.quantity), 0);
@@ -548,7 +564,7 @@ export class WarehouseService {
    */
   static async getWarehouseStock(warehouseId: string) {
     const movements = await prisma.stockMovement.findMany({
-      where: { warehouseId },
+      where: await this.movementsOf(prisma, warehouseId),
       include: {
         item: { select: { name: true, sku: true, unit: true } },
         batch: { select: { batchNumber: true, status: true } },
@@ -778,8 +794,8 @@ export class WarehouseService {
 
       const unbinnedMovements = await tx.stockMovement.findMany({
         where: {
+          ...(await this.movementsOf(tx, data.warehouseId)),
           itemId: data.itemId,
-          warehouseId: data.warehouseId,
           binId: null,
           ...(batchId ? { batchId } : {}),
         },
