@@ -60,6 +60,7 @@ import SetupRoutes from './modules/setup/setup.routes';
 import AlertRoutes from './modules/alerts/alert.routes';
 import ShippingRoutes from './modules/shipping/shipping.routes';
 import { webhook as shippingWebhook } from './modules/shipping/webhook';
+import OnlinePaymentRoutes, { razorpayWebhook } from './modules/razorpay/razorpay.routes';
 import EWayBillRoutes from './modules/eway-bill/ewaybill.routes';
 import AttachmentRoutes from './modules/attachments/attachment.routes';
 import ChatRoutes from './modules/chat/chat.routes';
@@ -96,6 +97,7 @@ app.use('/api/bulk-import', express.json({ limit: '2mb' }));
 // The signature on a store message covers the exact bytes sent.
 app.use('/api/store', express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as any).rawBody = buf.toString('utf8'); } }));
 app.post('/api/courier/updates', express.json({ limit: '1mb' }), shippingWebhook);
+app.post('/api/razorpay/webhook', express.raw({ type: '*/*', limit: '1mb' }), razorpayWebhook);
 app.use(express.json());
 
 app.use(requestLog);
@@ -124,6 +126,7 @@ app.get('/health', async (_req: Request, res: Response) => {
 // Online store
 app.use('/api/store', storeEvents);
 app.use('/api/online-orders', OnlineOrderRoutes);
+app.use('/api/online-payments', OnlinePaymentRoutes);
 
 // Warehouse Management
 app.get('/api/warehouses/next-code', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), InventoryController.getNextWarehouseCode);

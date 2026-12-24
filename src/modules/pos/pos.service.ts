@@ -1,3 +1,4 @@
+import { VERIFIED_ONLINE } from '../finance/operation-accounts';
 import { resolveSkuPriceMaster } from '../../utils/sku-pricing';
 import prisma from '../../lib/prisma';
 import { InventoryService } from '../inventory/inventory.service';
@@ -111,6 +112,11 @@ export async function resolvePosLine(
 }
 
 const COUNTER_BILL_DESCRIPTION = 'POS Counter Billing Sale';
+
+/** Carries the checked total out of a rolled-back checkout. */
+export class QuoteResult extends Error {
+  constructor(readonly total: number) { super('quote'); Object.setPrototypeOf(this, new.target.prototype); }
+}
 
 export class POSService {
 
@@ -552,7 +558,13 @@ export class POSService {
     // Sale Invoice created with a partial/zero receivedAmount.
     creditSale?: boolean,
     paidAmount?: number
-  }) {
+  },
+  /**
+   * Online payment only, and never taken from a request body.
+   * quoteOnly: check the bill and work out its total; nothing is saved.
+   * payment: the confirmed Razorpay payment this bill is made for.
+   */
+  online: { quoteOnly?: boolean; payment?: { id: string; amount: number; reference: string } } = {}) {
     // Validate prices first before proceeding
     if (data.items) {
       for (const item of data.items) {
@@ -627,6 +639,15 @@ export class POSService {
     }
 
     const result = await prisma.$transaction(async (tx) => {
+      if (online.payment) {
+        // One bill per online payment, however often it is confirmed.
+        await tx.$queryRaw`SELECT id FROM "OnlinePayment" WHERE id = ${online.payment.id} FOR UPDATE`;
+        const saved = await tx.onlinePayment.findUniqueOrThrow({ where: { id: online.payment.id } });
+        if (saved.status === 'POSTED') {
+          return tx.order.findUniqueOrThrow({ where: { id: saved.resultId! }, include: { orderItems: { include: { product: true } }, payments: true, customer: true, invoice: true, franchise: true } });
+        }
+        if (saved.status !== 'PAID' || saved.refundId) throw new AppError('This online payment is not confirmed.', 409);
+      }
       const invoiceNum = await nextDocumentNumber(tx, 'INV', 'INV');
 
       // Server-side price/discount trust boundary. The frontend already
@@ -674,6 +695,9 @@ export class POSService {
           `Paid amount ₹${paidLabel} is less than the bill total ₹${finalTotalAmount}. ` +
           'Collect the full amount, or save it as a credit sale against a customer or dealer.'
         );
+      }
+      if (online.payment && Math.abs(online.payment.amount - finalTotalAmount) > 0.009) {
+        throw new AppError(`The bill is now ₹${finalTotalAmount} but ₹${online.payment.amount} was paid. Prices changed after the payment started.`, 409);
       }
       const receivedNow = isCreditSale
         ? Math.min(Math.max(0, hasPaidAmount ? requestedPaid : 0), finalTotalAmount)
@@ -752,10 +776,12 @@ export class POSService {
       
       // Use provided accountId or fallback to default for the payment mode
       let finalAccountId = data.accountId;
+      if ((!finalAccountId || finalAccountId === "") && data.paymentMode === 'ONLINE') finalAccountId = 'ONLINE';
       if (!finalAccountId || finalAccountId === "") {
         const defaultAccount = await tx.account.findFirst({
           where: { 
             type: targetType as any,
+            status: 'ACTIVE',
             franchiseId: fid || null
           }
         });
@@ -783,6 +809,8 @@ export class POSService {
         orderId: order.id,
         invoiceId: invoice.id,
         franchiseId: fid,
+        ...(online.payment || online.quoteOnly ? { [VERIFIED_ONLINE]: true } : {}),
+        ...(online.payment ? { reference: online.payment.reference, idempotencyKey: `rzp:${online.payment.id}` } : {}),
         createdBy: 'POS_CHECKOUT'
       }) : null;
 
@@ -911,6 +939,10 @@ export class POSService {
         data: { inventory_deducted: true },
         include: { orderItems: { include: { product: true } }, payments: true, customer: true, invoice: true, franchise: true }
       });
+      if (online.quoteOnly) throw new QuoteResult(finalTotalAmount);
+      if (online.payment) {
+        await tx.onlinePayment.update({ where: { id: online.payment.id }, data: { status: 'POSTED', postedAt: new Date(), problem: null, resultId: updated.id, resultNumber: updated.invoiceNum } });
+      }
 
       return updated;
     });
@@ -1113,7 +1145,7 @@ export class POSService {
     let cashTotal = 0, upiTotal = 0, cardTotal = 0, otherTotal = 0;
     for (const p of receipts) {
       if (p.paymentMode === 'CASH') cashTotal += p.paidAmount;
-      else if (p.paymentMode === 'UPI') upiTotal += p.paidAmount;
+      else if (p.paymentMode === 'UPI' || p.paymentMode === 'ONLINE') upiTotal += p.paidAmount;
       else if (p.paymentMode === 'CARD') cardTotal += p.paidAmount;
       else otherTotal += p.paidAmount;
     }

@@ -248,7 +248,7 @@ async function receiveWithSale(tx: any, sale: { order: any; invoiceId: string; p
   const amount = Number(sale.payload?.receivedAmount || 0);
   if (!amount) return;
   if (!(amount > 0) || amount > sale.order.totalAmount + 0.01) throw new Error(`Received amount must be between 0 and the invoice total (${sale.order.totalAmount}).`);
-  const methods: Record<string, string> = { CASH: 'CASH', UPI: 'UPI', CARD: 'CARD', 'NET BANKING': 'BANK_TRANSFER', BANK_TRANSFER: 'BANK_TRANSFER' };
+  const methods: Record<string, string> = { CASH: 'CASH', ONLINE: 'ONLINE', UPI: 'UPI', CARD: 'CARD', 'NET BANKING': 'BANK_TRANSFER', BANK_TRANSFER: 'BANK_TRANSFER' };
   const method = methods[String(sale.payload?.paymentType || 'CASH').toUpperCase()];
   if (!method) throw new Error(`Set the received amount to 0 for payment type ${sale.payload?.paymentType}, and record the receipt in Payment-In.`);
   const { FinanceService } = require('../finance/finance.service');

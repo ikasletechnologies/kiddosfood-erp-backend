@@ -210,6 +210,7 @@ import { nextFreeNumber } from '../../utils/free-number.util';
 import { lockVendor, postVendorLedger, readBillOutstanding, syncVendorSettlement } from '../procurement/vendor-settlement';
 import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
 import { documentIdForSubmission } from '../../utils/submission-key.util';
+import { operationKind, VERIFIED_ONLINE } from './operation-accounts';
 
 
 // Shared Category Resolver
@@ -1644,7 +1645,7 @@ export class FinanceService {
   // decided (overpayment guard, status recompute, cancel-invoice guard) so
   // an invoice's history is correct regardless of which path it was paid
   // through.
-  private static async getInvoicePaidAmount(tx: any, invoiceId: string): Promise<number> {
+  static async getInvoicePaidAmount(tx: any, invoiceId: string): Promise<number> {
     const [direct, credits, allocated] = await Promise.all([
       tx.payment.aggregate({
         where: { invoiceId, status: 'PAID', isCancelled: false },
@@ -1760,10 +1761,11 @@ export class FinanceService {
       BANK_TRANSFER: 'BANK_TRANSFER',
       CHEQUE: 'CHEQUE',
       NEFT: 'NEFT',
+      ONLINE: 'ONLINE',
       CREDIT: 'CASH', // Default CREDIT to CASH
       ADVANCE: 'CASH' // Default ADVANCE to CASH
     };
-    const resolvedPaymentMode = paymentModeMap[data.method] || paymentModeMap[sourceId] || 'CASH';
+    let resolvedPaymentMode = paymentModeMap[data.method] || paymentModeMap[sourceId] || 'CASH';
 
     // Multi-invoice receipt support: `data.allocations` is an optional
     // [{invoiceId, amount}] list. A single-entry list behaves EXACTLY like
@@ -1809,6 +1811,14 @@ export class FinanceService {
         chequeDetails,
         tx
       );
+      if (operationKind(account) === 'ONLINE') {
+        // Customer money counts as received online only when Razorpay says so.
+        // A vendor's refund, or a payment made by HQ, carries a reference instead.
+        if (flow === 'IN' && status === 'PAID' && data.entityType !== 'VENDOR' && !data[VERIFIED_ONLINE]) {
+          throw new PaymentValidationError('ONLINE_NOT_VERIFIED', 'An online payment is recorded only after Razorpay confirms it. Use "Collect online", or choose Cash or Credit.');
+        }
+        resolvedPaymentMode = 'ONLINE';
+      }
 
       // A vendor is paid (or refunds) through an account of its own branch.
       if ((data.entityType || (flow === 'OUT' ? 'VENDOR' : '')) === 'VENDOR' && entityId && account) {
@@ -2236,7 +2246,8 @@ export class FinanceService {
   static async cancelPayment(
     paymentId: string,
     actor?: (ActingUser & { label?: string | null }) | null,
-    reason?: string
+    reason?: string,
+    gatewayRefunded = false
   ) {
     // Audit C-07. The previous version guessed the direction from entityType
     // (wrong for vendor refunds, customer refunds, payroll, transfers),
@@ -2279,11 +2290,15 @@ export class FinanceService {
 
       // An internal transfer is two rows (OUT leg + "-IN" leg); cancelling
       // either cancels both so the two accounts stay balanced.
+      if (original.idempotencyKey?.startsWith('rzp:') && !gatewayRefunded) {
+        throw new AppError('This was paid through Razorpay. Refund it from Banking > Online Payments, so the customer gets the money back.', 409);
+      }
       if (original.idempotencyKey?.startsWith('hq-receipt:')) {
         throw new AppError('Cancel the original franchise payment to reverse both accounts.', 409);
       }
       const legs: any[] = [original];
-      if (original.sourceModule === 'FRANCHISE' && original.approvedBy && !original.reversalOfPaymentId) {
+      // Money Razorpay put straight into HQ's account has no branch leg to pair with.
+      if (original.sourceModule === 'FRANCHISE' && original.approvedBy && !original.reversalOfPaymentId && original.flow !== 'IN') {
         const receipt = await tx.payment.findUnique({ where: { idempotencyKey: `hq-receipt:${original.id}` } });
         if (!receipt || receipt.isCancelled || receipt.paidAmount !== original.paidAmount || receipt.flow !== 'IN') {
           throw new AppError('Reconcile the HQ receipt before cancelling this payment.', 409);
@@ -3365,6 +3380,7 @@ export class FinanceService {
           flow: 'IN',
           status: 'PAID',
           sourceAccount: data.onlineOrder?.account.id || targetType,
+          ...(data.onlineOrder ? { [VERIFIED_ONLINE]: true } : {}),
           method: paymentMode,
           franchiseId: data.onlineOrder ? data.onlineOrder.account.franchiseId : data.franchiseId,
           ...(online?.paymentRef ? { reference: online.paymentRef } : {}),

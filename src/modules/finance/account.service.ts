@@ -3,6 +3,7 @@ import { FranchiseService } from '../franchise/franchise.service';
 import { PaymentValidationError } from '../../utils/errors';
 import { AppError } from '../../middleware/error.middleware';
 import { actorFromUser, writeAuditLog } from '../../lib/audit-log';
+import { ensureOperationAccounts, operationAccount, operationKind } from './operation-accounts';
 
 
 /** Everything that can point at an account. One row in any of them means the account is in use. */
@@ -66,8 +67,10 @@ export class AccountService {
       : hq && scopeFranchiseId === hq.id
         ? { OR: [{ franchiseId: scopeFranchiseId }, { franchiseId: null }] }
         : { franchiseId: scopeFranchiseId };
+    if (scopeFranchiseId && !all) await ensureOperationAccounts(scopeFranchiseId);
+    // Closed accounts keep their history but can no longer be chosen.
     const accounts = await prisma.account.findMany({
-      where: scopeWhere,
+      where: { ...scopeWhere, status: 'ACTIVE' },
       orderBy: { name: 'asc' },
       include: {
         // Only posted, non-cancelled payments count as "activity" — same
@@ -94,7 +97,7 @@ export class AccountService {
         lastTransaction = { type: 'OUTFLOW', amount: lastExpense.amount, date: lastExpense.createdAt, note: lastExpense.payee || lastExpense.category || 'Business Expense' };
       }
 
-      return { ...acc, lastTransaction, hasHistory: hasHistory(_count) };
+      return { ...acc, operation: operationKind(acc), lastTransaction, hasHistory: hasHistory(_count) };
     });
   }
 
@@ -207,10 +210,11 @@ export class AccountService {
     // Check if account has transactions before deleting
     const account = await prisma.account.findUnique({
       where: { id },
-      include: { _count: { select: { payments: true, vendorLedgers: true } } }
+      include: { _count: { select: ACCOUNT_HISTORY } }
     });
 
-    if (account && (account._count.payments > 0 || account._count.vendorLedgers > 0)) {
+    if (operationKind(account)) throw new Error('The Cash and Online accounts cannot be deleted.');
+    if (account && hasHistory(account._count)) {
       throw new Error("Cannot delete account with existing transaction history.");
     }
 
@@ -344,6 +348,14 @@ export class AccountService {
       }
     }
 
+    // No account named: the owner's own Cash or Online account.
+    const named = !!sourceAccount && sourceAccount.length > 20;
+    if (!named && modeUpper === 'ONLINE') {
+      const online = await operationAccount('ONLINE', franchiseId, db);
+      if (!online) throw new PaymentValidationError('ONLINE_NOT_AVAILABLE', 'A branch takes cash or credit only. Online payments are collected by HQ.');
+      return online;
+    }
+
     // 1. CASH Mode
     if (modeUpper === 'CASH') {
       let account: any = null;
@@ -360,6 +372,13 @@ export class AccountService {
           where: {
             type: 'CASH',
             status: 'ACTIVE',
+            accountCode: { startsWith: 'OP-CASH:' },
+            franchise: franchiseId ? { id: franchiseId } : { isHQ: true }
+          }
+        }) || await db.account.findFirst({
+          where: {
+            type: 'CASH',
+            status: 'ACTIVE',
             ...(franchiseId ? { franchiseId } : {})
           }
         });
@@ -367,6 +386,7 @@ export class AccountService {
         if (!account && franchiseId && !(await this.branchOnly(franchiseId, db))) {
           account = await db.account.findFirst({ where: { type: 'CASH', status: 'ACTIVE', franchiseId: null } });
         }
+        if (!account) account = await operationAccount('CASH', franchiseId, db);
       }
 
       if (!account) {

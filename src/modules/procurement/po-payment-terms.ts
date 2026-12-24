@@ -15,7 +15,7 @@ export const PO_PAYMENT_TERMS = ['IMMEDIATE', 'ADVANCE_100', 'ADVANCE_PARTIAL', 
 export type POPaymentTerms = typeof PO_PAYMENT_TERMS[number];
 
 /** Payment modes FinanceService can record for an advance (mapped 1:1 to PaymentMode). */
-export const ADVANCE_PAYMENT_MODES = ['CASH', 'BANK_TRANSFER', 'NEFT', 'UPI'] as const;
+export const ADVANCE_PAYMENT_MODES = ['CASH', 'ONLINE', 'BANK_TRANSFER', 'NEFT', 'UPI'] as const;
 
 const EPS = 0.01;
 const round2 = (n: number) => Math.round(n * 100) / 100;

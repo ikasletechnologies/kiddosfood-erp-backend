@@ -1,3 +1,4 @@
+import { operationAccount } from '../finance/operation-accounts';
 import { Prisma } from '@prisma/client';
 import prisma from '../../lib/prisma';
 import { FranchiseService } from '../franchise/franchise.service';
@@ -122,9 +123,15 @@ export class WarehouseService {
     return note;
   }
 
+  /** The fund's own account while it is still open; HQ's Cash after it is closed. */
+  private static async fundAccount(db: any = prisma) {
+    const own = await db.account.findUnique({ where: { accountCode: CENTRAL_FUND_ACCOUNT_CODE } });
+    return own?.status === 'ACTIVE' ? own : operationAccount('CASH', null, db);
+  }
+
   static async getCentralFunds() {
     const warehouse = await this.centralWarehouse();
-    const account = await prisma.account.findUnique({ where: { accountCode: CENTRAL_FUND_ACCOUNT_CODE } });
+    const account = await this.fundAccount();
     const history = await prisma.payment.findMany({
       where: {
         entityType: CENTRAL_FUND_ENTITY_TYPE,
@@ -157,18 +164,8 @@ export class WarehouseService {
       const warehouse = await this.centralWarehouse(tx);
       const hq = await tx.franchise.findFirst({ where: { isHQ: true }, select: { id: true } });
       if (!hq) throw new Error('HQ franchise is not configured.');
-      const account = await tx.account.upsert({
-        where: { accountCode: CENTRAL_FUND_ACCOUNT_CODE },
-        update: {},
-        create: {
-          name: 'Central Warehouse Fund',
-          type: 'CASH',
-          balance: 0,
-          accountCode: CENTRAL_FUND_ACCOUNT_CODE,
-          status: 'ACTIVE',
-          franchiseId: hq.id,
-        },
-      });
+      const account = await this.fundAccount(tx);
+      if (!account) throw new Error('HQ franchise is not configured.');
       if (account.franchiseId !== hq.id) throw new Error('Central Warehouse fund account is not linked to HQ.');
       return FinanceService.createPayment({
         amount,

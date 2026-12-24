@@ -2678,6 +2678,7 @@ enum PaymentMode {
   NEFT
   RTGS
   IMPS
+  ONLINE
 }
 
 enum AccountType {
@@ -3333,4 +3334,39 @@ model ShippingWebhookEvent {
   attempts    Int       @default(0)
   receivedAt  DateTime  @default(now())
   processedAt DateTime?
+}
+
+/// One attempt to collect money through Razorpay. The bill or order is made
+/// from what is saved here, only after Razorpay confirms the payment.
+/// status: CREATED (waiting) -> PAID (money taken, not yet in the books)
+/// -> POSTED (in the books). REFUNDED and CLOSED are final.
+model OnlinePayment {
+  id                String    @id @default(uuid())
+  purpose           String
+  status            String    @default("CREATED")
+  mode              String
+  amountPaise       Int
+  franchiseId       String?
+  targetId          String?
+  payload           Json?
+  description       String
+  razorpayOrderId   String?   @unique
+  paymentLinkId     String?   @unique
+  paymentLinkUrl    String?
+  razorpayPaymentId String?   @unique
+  feePaise          Int?
+  feeExpenseId      String?
+  refundId          String?
+  problem           String?
+  resultId          String?
+  resultNumber      String?
+  createdById       String?
+  createdBy         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  paidAt            DateTime?
+  postedAt          DateTime?
+
+  @@index([status, createdAt])
+  @@index([targetId])
 }

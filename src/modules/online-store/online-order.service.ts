@@ -1,3 +1,4 @@
+import { operationKind } from '../finance/operation-accounts';
 import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog } from '../../lib/audit-log';
@@ -77,7 +78,7 @@ async function holdStock(tx: any, orderId: string): Promise<string | null> {
 
 /** The bank accounts of HQ: the store's payments are settled into one of them. */
 async function hqBankAccounts(hqId: string) {
-  return prisma.account.findMany({ where: { type: 'BANK', status: 'ACTIVE', OR: [{ franchiseId: null }, { franchiseId: hqId }] }, select: { id: true, name: true, franchiseId: true }, orderBy: { name: 'asc' } });
+  return prisma.account.findMany({ where: { type: 'BANK', status: 'ACTIVE', OR: [{ franchiseId: null }, { franchiseId: hqId }] }, select: { id: true, name: true, franchiseId: true, accountCode: true }, orderBy: { name: 'asc' } });
 }
 
 async function lock(tx: any, id: string) {
@@ -276,7 +277,7 @@ export class OnlineOrderService {
       lines.push({ productId: product.id, name: product.name, quantity: item.quantity, unitPrice: item.unitPrice, gst: stock.gstRate ?? product.taxPercent ?? 0 });
     }
     const accounts = await hqBankAccounts(hq.id);
-    const account = input.accountId ? accounts.find(a => a.id === input.accountId) : accounts.length === 1 ? accounts[0] : undefined;
+    const account = input.accountId ? accounts.find(a => a.id === input.accountId) : accounts.length === 1 ? accounts[0] : accounts.find(a => operationKind(a) === 'ONLINE');
     if (!account) throw bad(accounts.length ? 'Choose the bank account that receives the online payments.' : 'Add a bank account for HQ in Accounts first. The online payment is posted to it.');
     const customer = await this.customerFor(order, hq.id);
     const address: any = order.address || {};

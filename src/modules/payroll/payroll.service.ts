@@ -1,3 +1,4 @@
+import { operationKind } from '../finance/operation-accounts';
 import prisma from '../../lib/prisma';
 import { FinanceService } from '../finance/finance.service';
 
@@ -233,6 +234,7 @@ export class PayrollService {
       if (payslip.status === 'PAID') throw new Error('Payslip is already paid');
 
       // 1. Central Payment & Account Adjustment
+      const source = await tx.account.findUnique({ where: { id: accountId }, select: { type: true, accountCode: true } });
       await FinanceService.createPayment({
         tx,
         amount: payslip.netSalary,
@@ -240,7 +242,7 @@ export class PayrollService {
         status: 'PAID',
         sourceAccount: accountId,
         franchiseId,
-        method: 'BANK_TRANSFER', // Default for salary
+        method: source?.type === 'CASH' ? 'CASH' : operationKind(source) || 'BANK_TRANSFER',
         sourceModule: 'PAYROLL',
         linkedDocType: 'PAYSLIP',
         linkedDocId: payslip.id,

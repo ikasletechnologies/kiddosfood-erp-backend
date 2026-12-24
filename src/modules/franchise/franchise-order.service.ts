@@ -12,6 +12,7 @@ import SocketService from '../../lib/socket';
 import { AppError } from '../../middleware/error.middleware';
 import { writeAuditLog } from '../../lib/audit-log';
 import { documentIdForSubmission } from '../../utils/submission-key.util';
+import { operationAccount } from '../finance/operation-accounts';
 import { requirePositiveAmount } from '../../utils/ownership.util';
 import { activeInvoiceForOrder, franchiseOrderPaidAmount, postFranchiseLedger, syncFranchiseOrderPaid } from './franchise-order-billing';
 
@@ -383,6 +384,10 @@ const HQ_RECEIPTS = {
 const receivedByHq = (invoice: { payments: Array<{ paidAmount: number }>; allocations: Array<{ amount: number }> }) =>
   invoice.payments.reduce((sum, p) => sum + p.paidAmount, 0) + invoice.allocations.reduce((sum, a) => sum + a.amount, 0);
 
+class OrderQuote extends Error {
+  constructor(readonly total: number) { super('quote'); Object.setPrototypeOf(this, new.target.prototype); }
+}
+
 export class FranchiseOrderService {
   // ─── Create Order ──────────────────────────────────────────────────────────
   static async createOrder(data: {
@@ -413,7 +418,49 @@ export class FranchiseOrderService {
     }
   }
 
-  private static async placeOrder(data: Parameters<typeof FranchiseOrderService.createOrder>[0], submissionId?: string) {
+  /** What an order would cost, from the server's own prices. Nothing is saved. */
+  static async quoteOrder(data: Parameters<typeof FranchiseOrderService.createOrder>[0]): Promise<number> {
+    try {
+      await this.placeOrder(data, undefined, true);
+    } catch (error) {
+      if (error instanceof OrderQuote) return error.total;
+      throw error;
+    }
+    throw new Error('Could not work out the order total.');
+  }
+
+  /**
+   * Money the branch paid HQ through Razorpay. It is already in HQ's hands, so
+   * there is nothing for HQ to confirm and no branch account to take it from.
+   */
+  static async recordOnlinePayment(tx: any, id: string, payment: { onlinePaymentId: string; amount: number; reference: string; paidBy?: string | null }) {
+    await tx.$queryRaw`SELECT id FROM "FranchiseOrder" WHERE id = ${id} FOR UPDATE`;
+    const order = await tx.franchiseOrder.findUnique({ where: { id }, include: { franchise: true } });
+    if (!order) throw new AppError('Order not found', 404);
+    if (order.status === FranchiseOrderStatus.CANCELLED) throw new AppError('The order was cancelled before the payment came.', 409);
+    const paid = await franchiseOrderPaidAmount(tx, order, (await activeInvoiceForOrder(tx, id))?.id);
+    const due = Number((order.totalAmount - paid).toFixed(2));
+    if (payment.amount > due + 0.009) throw new AppError(`Only ₹${Math.max(0, due)} is due on order ${order.orderNumber}, but ₹${payment.amount} was paid.`, 409);
+    const account = await operationAccount('ONLINE', null, tx);
+    if (!account) throw new AppError('HQ is not set up.', 409);
+    await AccountService.adjustBalance(tx, account.id, payment.amount, 'INFLOW');
+    await tx.payment.create({
+      data: {
+        idempotencyKey: `rzp:${payment.onlinePaymentId}`, paidAmount: payment.amount, flow: 'IN', status: 'SUCCESS',
+        accountId: account.id, paymentMode: 'ONLINE', sourceModule: 'FRANCHISE', linkedDocType: 'INVOICE',
+        linkedDocId: order.orderNumber, entityType: 'FRANCHISE', entityId: order.franchiseId,
+        transactionRef: payment.reference, createdBy: payment.paidBy || 'FRANCHISE_USER', approvedBy: 'RAZORPAY',
+      },
+    });
+    await postFranchiseLedger(tx, {
+      franchiseId: order.franchiseId, change: -payment.amount, referenceType: FranchiseLedgerRefType.PAYMENT, referenceId: order.orderNumber,
+      note: `Online payment ${payment.reference} for order ${order.orderNumber}`,
+    });
+    await syncFranchiseOrderPaid(tx, id);
+    return order;
+  }
+
+  private static async placeOrder(data: Parameters<typeof FranchiseOrderService.createOrder>[0], submissionId?: string, quoteOnly = false) {
     const orderType = data.orderType ?? FranchiseOrderType.REQUEST;
     return prisma.$transaction(async tx => {
       // Load products to validate and price them
@@ -487,6 +534,7 @@ export class FranchiseOrderService {
       const taxAmount   = 0; // Excluded for Franchise Product Orders
       const delivery    = 0; // No delivery charge for Franchise Product Orders
       const grandTotal  = subtotal;
+      if (quoteOnly) throw new OrderQuote(grandTotal);
 
       const order = await tx.franchiseOrder.create({
         data: {

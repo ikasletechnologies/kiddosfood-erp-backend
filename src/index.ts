@@ -5,6 +5,7 @@ import { createServer } from 'http';
 import SocketService from './lib/socket';
 import { initChatSocket } from './modules/chat/chat.socket';
 import { startShippingJobs } from './modules/shipping/shipping.jobs';
+import { startOnlinePaymentSweep } from './modules/razorpay/online-payment.service';
 import { startOnlineStoreSync } from './modules/online-store/online-order.service';
 
 const PORT = process.env.PORT || 5000;
@@ -23,6 +24,7 @@ httpServer.listen(PORT, () => {
   console.log(`🔌 WebSocket server active`);
   startOnlineStoreSync();
   startShippingJobs();
+  startOnlinePaymentSweep();
 });
 // Reload trigger: 2026-10-11T11:55:00
 

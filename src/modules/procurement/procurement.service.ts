@@ -2028,7 +2028,8 @@ export class ProcurementService {
       CHEQUE: 'CHEQUE',
       NEFT: 'NEFT',
       RTGS: 'RTGS',
-      IMPS: 'IMPS'
+      IMPS: 'IMPS',
+      ONLINE: 'ONLINE'
     };
     const method = modeMap[String(paymentMode || 'CASH').toUpperCase()] || 'CASH';
     // The old Payables screen sent the bill's id as the order's id too.

@@ -34,10 +34,7 @@ export class AccountController {
 
   static async create(req: Request, res: Response) {
     try {
-      const user = (req as any).user;
-      const franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
-      const account = await AccountService.createAccount({ ...req.body, franchiseId });
-      res.status(201).json(account);
+      return res.status(410).json({ error: 'Money is kept in Cash and Online only. New accounts cannot be added.' });
     } catch (error: any) {
       res.status(400).json({ error: error.message });
     }
