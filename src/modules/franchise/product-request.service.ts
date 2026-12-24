@@ -2,6 +2,7 @@ import prisma from '../../lib/prisma';
 import { AppError } from '../../middleware/error.middleware';
 import { FranchiseOrderService } from './franchise-order.service';
 import SocketService from '../../lib/socket';
+import { franchisePaymentsToConfirm } from './franchise-payment-notice';
 
 interface RequestLine {
   productId: string;
@@ -56,21 +57,23 @@ export class ProductRequestService {
     return request;
   }
 
-  /** What the branches asked for and HQ has not decided yet: open requests, and product orders to approve. */
+  /** What waits for HQ: open requests, product orders to approve, and branch payments to confirm. */
   static async waitingForHq() {
     const requestWhere = { requestType: 'PRODUCT_REQUEST', status: 'PENDING' };
     const newest = { orderBy: { createdAt: 'desc' as const }, take: 5 };
-    const [requests, orders, requestRows, orderRows] = await Promise.all([
+    const [requests, orders, requestRows, orderRows, payments] = await Promise.all([
       prisma.franchiseRequest.count({ where: requestWhere }),
       prisma.franchiseOrder.count({ where: { status: 'PENDING' } }),
       prisma.franchiseRequest.findMany({ where: requestWhere, include: { franchise: { select: { name: true } } }, ...newest }),
       prisma.franchiseOrder.findMany({ where: { status: 'PENDING' }, include: { franchise: { select: { name: true } }, items: { include: { product: { select: { name: true } } } } }, ...newest }),
+      franchisePaymentsToConfirm(),
     ]);
     const latest = [
       ...(await this.present(requestRows)).map(r => ({ kind: 'REQUEST', id: r.id, number: r.requestNumber, franchise: r.franchise.name, createdAt: r.createdAt, items: r.products.map((p: RequestLine) => ({ name: p.productName, quantity: p.requestedQuantity })) })),
       ...orderRows.map(o => ({ kind: 'ORDER', id: o.id, number: o.orderNumber, franchise: o.franchise.name, createdAt: o.createdAt, items: o.items.map(i => ({ name: i.product.name, quantity: i.quantity })) })),
+      ...payments.slice(0, 5).map(p => ({ kind: 'PAYMENT', ...p, items: [] })),
     ].sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime()).slice(0, 5);
-    return { requests, orders, latest };
+    return { requests, orders, payments: payments.length, latest };
   }
 
   static async list(where: any) {

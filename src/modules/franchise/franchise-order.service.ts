@@ -1,3 +1,4 @@
+import { announceFranchisePayment, FranchisePaymentStep } from './franchise-payment-notice';
 import { resolveSkuPriceMaster } from '../../utils/sku-pricing';
 import { resolveSellingPrice, resolvePartyChannel, assertChannelPrice } from '../../utils/selling-price.util';
 import { assertBillablePrice } from '../../utils/selling-price.util';
@@ -1094,7 +1095,8 @@ export class FranchiseOrderService {
   // ─── Payment ───────────────────────────────────────────────────────────
   static async recordPayment(id: string, amount?: number, accountId?: string, paidBy?: string, isHqAdmin: boolean = false, requestId?: string) {
     if (amount !== undefined && amount !== null) amount = requirePositiveAmount(amount, 'Payment amount');
-    return prisma.$transaction(async (tx) => {
+    let notice: { step: FranchisePaymentStep; id: string; amount: number } | null = null;
+    const paidOrder = await prisma.$transaction(async (tx) => {
       // One payment at a time per order: two clicks must not pay twice.
       await tx.$queryRaw`SELECT id FROM "FranchiseOrder" WHERE id = ${id} FOR UPDATE`;
       const order = await tx.franchiseOrder.findUnique({
@@ -1187,6 +1189,8 @@ export class FranchiseOrderService {
           transactionRef: `HQ receipt for ${order.orderNumber}`, createdBy: paidBy || 'HQ_ADMIN'
         })) });
 
+        notice = { step: 'RECEIVED', id: unapprovedPayments[0].id, amount: totalAmountToReceive };
+
         // 3. A part payment leaves the order part paid, confirmed or not.
         await syncFranchiseOrderPaid(tx, id);
         const updatedOrder = await tx.franchiseOrder.findUniqueOrThrow({
@@ -1253,7 +1257,7 @@ export class FranchiseOrderService {
         }
 
         // 4. Record SINGLE Source Payment (approvedBy is null until HQ confirms receipt)
-        await tx.payment.create({
+        const saved = await tx.payment.create({
           data: {
             idempotencyKey: key,
             paidAmount: payAmount,
@@ -1272,6 +1276,8 @@ export class FranchiseOrderService {
           }
         });
 
+        notice = { step: 'PAID', id: saved.id, amount: payAmount };
+
         // 5. The branch owes HQ that much less.
         await postFranchiseLedger(tx, {
           franchiseId: order.franchiseId, change: -payAmount, referenceType: FranchiseLedgerRefType.PAYMENT, referenceId: order.orderNumber,
@@ -1288,6 +1294,9 @@ export class FranchiseOrderService {
         return updatedOrder;
       }
     });
+    const done = notice as { step: FranchisePaymentStep; id: string; amount: number } | null;
+    if (done) await announceFranchisePayment(done.step, { id: done.id, franchiseId: paidOrder.franchiseId, amount: done.amount, number: paidOrder.orderNumber });
+    return paidOrder;
   }
 }
 

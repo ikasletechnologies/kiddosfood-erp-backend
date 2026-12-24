@@ -5,6 +5,7 @@ import { writeAuditLog } from '../../lib/audit-log';
 import { isSuperAdmin } from '../../utils/ownership.util';
 import { FranchiseService } from '../franchise/franchise.service';
 import { FranchiseOrderService } from '../franchise/franchise-order.service';
+import { announceFranchisePayment } from '../franchise/franchise-payment-notice';
 import { FinanceService } from '../finance/finance.service';
 import { operationAccount, VERIFIED_ONLINE } from '../finance/operation-accounts';
 import { POSService, QuoteResult } from '../pos/pos.service';
@@ -227,11 +228,12 @@ export class OnlinePaymentService {
         const orderId = row.purpose === 'FRANCHISE_ORDER'
           ? (await FranchiseOrderService.createOrder({ ...(row.payload as any), idempotencyKey: `rzp-${row.id}`, userId: row.createdById || 'online' })).id
           : row.targetId!;
-        await prisma.$transaction(async tx => {
+        // Set when a franchise paid HQ (not when a branch collected from its own customer).
+        const fromFranchise = await prisma.$transaction(async tx => {
           await tx.$queryRaw`SELECT id FROM "OnlinePayment" WHERE id = ${id} FOR UPDATE`;
           const now = await tx.onlinePayment.findUniqueOrThrow({ where: { id } });
-          if (now.status !== 'PAID' || now.refundId) return;
-          let resultNumber: string;
+          if (now.status !== 'PAID' || now.refundId) return null;
+          let resultNumber: string, payer: string | null = null;
           if (row.purpose === 'INVOICE') {
             const invoice = await tx.invoice.findUniqueOrThrow({ where: { id: orderId }, include: { order: true } });
             const o = invoice.order;
@@ -243,11 +245,16 @@ export class OnlinePaymentService {
               createdBy: row.createdBy || 'RAZORPAY',
             });
             resultNumber = o.invoiceNum;
+            if (o.partyType === 'FRANCHISE') payer = o.partyId;
           } else {
-            resultNumber = (await FranchiseOrderService.recordOnlinePayment(tx, orderId, { onlinePaymentId: id, amount, reference, paidBy: row.createdBy })).orderNumber;
+            const order = await FranchiseOrderService.recordOnlinePayment(tx, orderId, { onlinePaymentId: id, amount, reference, paidBy: row.createdBy });
+            resultNumber = order.orderNumber;
+            payer = order.franchiseId;
           }
           await tx.onlinePayment.update({ where: { id }, data: { status: 'POSTED', postedAt: new Date(), problem: null, resultId: orderId, resultNumber } });
+          return payer && { franchiseId: payer, number: resultNumber };
         });
+        if (fromFranchise) await announceFranchisePayment('ONLINE', { id, amount, ...fromFranchise });
       }
     } catch (error) {
       console.error(`[razorpay] payment ${id} is paid but not booked:`, messageOf(error));

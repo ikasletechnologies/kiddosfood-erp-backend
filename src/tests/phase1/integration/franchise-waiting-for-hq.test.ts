@@ -1,7 +1,7 @@
 // A branch's product request reaches HQ at once, and is counted until HQ decides.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { requireTestDatabase, ensureHq, createFranchise, createUser, tokenFor, startServer, call, uid } from '../helpers/fixtures';
+import { requireTestDatabase, ensureHq, createFranchise, createUser, createAccount, tokenFor, startServer, call, uid } from '../helpers/fixtures';
 import prisma from '../../../lib/prisma';
 import SocketService from '../../../lib/socket';
 
@@ -56,4 +56,34 @@ test('a request is announced, counted while it waits, and gone once decided', as
 test('a request is saved even when the message cannot be sent', async () => {
   (SocketService as any).notify = () => { throw new Error('socket down'); };
   await api('POST', P, fa, 201, { products: [{ productId: product.id, unit: 'PC', requestedQuantity: 1 }] });
+});
+
+test('a branch payment is announced to HQ and waits until HQ confirms it, then the branch is told', async () => {
+  (SocketService as any).notify = (event: string, franchiseId: string, payload: any) => { heard.push({ event, franchiseId, payload }); };
+  const branchCash = await createAccount(A.id, 1000), hqCash = await createAccount((await ensureHq()).id, 0);
+  const place = async () => (await prisma.franchiseOrder.create({ data: { orderNumber: `FO-T-${uid()}`, franchiseId: A.id, status: 'DELIVERED', totalAmount: 100, items: { create: [{ productId: product.id, quantity: 1, unitPrice: 100, totalAmount: 100 }] } } as any }));
+  const start = await waiting();
+  const order = await place();
+  heard = [];
+  const pay = (body: any, user: any, status = 200) => api('POST', `/api/franchise-orders/${order.id}/payment`, user, status, body);
+  await pay({ amount: 40, accountId: branchCash.id, requestId: 'one' }, fa);
+  await pay({ amount: 40, accountId: branchCash.id, requestId: 'one' }, fa); // the same click again
+  await pay({ amount: 60, accountId: branchCash.id, requestId: 'two' }, fa);
+  await pay({ amount: 5, accountId: branchCash.id, requestId: 'three' }, fa, 400);
+  const paid = () => heard.filter(h => h.event === 'franchise-payment').map(h => [h.franchiseId === A.id, h.payload.step, h.payload.amount, h.payload.number, h.payload.franchise.name]);
+  assert.deepEqual(paid(), [[true, 'PAID', 40, order.orderNumber, A.name], [true, 'PAID', 60, order.orderNumber, A.name]]);
+  let now = await waiting();
+  assert.equal(now.payments, start.payments + 1, 'one line per order');
+  assert.deepEqual([now.latest[0].kind, now.latest[0].id, now.latest[0].number, now.latest[0].franchise, now.latest[0].amount], ['PAYMENT', order.id, order.orderNumber, A.name, 100]);
+
+  await pay({ amount: 100, accountId: hqCash.id }, sa);
+  assert.deepEqual(paid()[2], [true, 'RECEIVED', 100, order.orderNumber, A.name]);
+  now = await waiting();
+  assert.equal(now.payments, start.payments);
+
+  // A message that cannot be sent never undoes the payment.
+  (SocketService as any).notify = () => { throw new Error('socket down'); };
+  const other = await place();
+  await api('POST', `/api/franchise-orders/${other.id}/payment`, fa, 200, { amount: 100, accountId: branchCash.id });
+  assert.equal((await waiting()).payments, start.payments + 1);
 });

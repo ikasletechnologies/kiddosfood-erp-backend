@@ -1,3 +1,4 @@
+import { announceFranchisePayment } from '../franchise/franchise-payment-notice';
 import { Request, Response } from 'express';
 import { FinanceService, resolveInvoiceDate } from './finance.service';
 import { gstRegistrations, gstReportFor } from './gst-registration';
@@ -475,6 +476,10 @@ export class FinanceController {
         franchiseId,
         createdBy: user?.fullName || user?.email || 'System'
       });
+      // HQ took a franchise's money itself: the branch is told it has arrived.
+      if (isSuperAdmin(user) && payment.entityType === 'FRANCHISE' && payment.entityId && payment.flow === 'IN' && payment.status === 'PAID') {
+        await announceFranchisePayment('RECEIVED', { id: payment.id, franchiseId: payment.entityId, amount: payment.paidAmount, number: payment.paymentNumber });
+      }
       res.status(201).json(payment);
     } catch (error: any) {
       if (error.statusCode === 401 || error.statusCode === 403 || error.statusCode === 404) {
