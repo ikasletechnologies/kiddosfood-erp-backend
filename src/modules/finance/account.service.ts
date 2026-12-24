@@ -352,7 +352,7 @@ export class AccountService {
     const named = !!sourceAccount && sourceAccount.length > 20;
     if (!named && modeUpper === 'ONLINE') {
       const online = await operationAccount('ONLINE', franchiseId, db);
-      if (!online) throw new PaymentValidationError('ONLINE_NOT_AVAILABLE', 'A branch takes cash or credit only. Online payments are collected by HQ.');
+      if (!online) throw new PaymentValidationError('ONLINE_NOT_AVAILABLE', 'This branch has not connected its own Razorpay yet. Choose Cash or Credit.');
       return online;
     }
 

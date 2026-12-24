@@ -2291,7 +2291,7 @@ export class FinanceService {
       // An internal transfer is two rows (OUT leg + "-IN" leg); cancelling
       // either cancels both so the two accounts stay balanced.
       if (original.idempotencyKey?.startsWith('rzp:') && !gatewayRefunded) {
-        throw new AppError('This was paid through Razorpay. Refund it from Banking > Online Payments, so the customer gets the money back.', 409);
+        throw new AppError('This was paid through Razorpay. Refund it from Cash & Online, so the customer gets the money back.', 409);
       }
       if (original.idempotencyKey?.startsWith('hq-receipt:')) {
         throw new AppError('Cancel the original franchise payment to reverse both accounts.', 409);

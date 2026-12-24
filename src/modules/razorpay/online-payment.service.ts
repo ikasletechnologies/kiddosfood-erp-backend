@@ -8,7 +8,8 @@ import { FranchiseOrderService } from '../franchise/franchise-order.service';
 import { FinanceService } from '../finance/finance.service';
 import { operationAccount, VERIFIED_ONLINE } from '../finance/operation-accounts';
 import { POSService, QuoteResult } from '../pos/pos.service';
-import { isConfigured, keyId, razorpay, razorpayMode, RzpPayment, validCheckoutSignature, webhookReady } from './razorpay.client';
+import { keysOf } from './branch-razorpay';
+import { modeOf, razorpay, RzpPayment, validCheckoutSignature } from './razorpay.client';
 
 type User = { userId: string; role: string; franchiseId?: string | null; fullName?: string; email?: string };
 type Purpose = 'FRANCHISE_ORDER' | 'FRANCHISE_DUE' | 'COUNTER_BILL' | 'INVOICE';
@@ -22,7 +23,7 @@ const messageOf = (e: any) => String(e?.message || 'Unknown problem').slice(0, 4
 const view = (row: OnlinePayment) => ({
   id: row.id, purpose: row.purpose, status: row.status, mode: row.mode, amount: rupees(row.amountPaise), description: row.description,
   paymentLinkUrl: row.paymentLinkUrl, razorpayPaymentId: row.razorpayPaymentId, fee: row.feePaise == null ? null : rupees(row.feePaise),
-  problem: row.problem, resultId: row.resultId, resultNumber: row.resultNumber, createdBy: row.createdBy, createdAt: row.createdAt, paidAt: row.paidAt,
+  problem: row.problem, resultId: row.resultId, resultNumber: row.resultNumber, createdBy: row.createdBy, createdAt: row.createdAt, paidAt: row.paidAt, collectorId: row.collectorId,
 });
 
 async function hqId() {
@@ -30,23 +31,36 @@ async function hqId() {
   if (!hq) throw new AppError('HQ is not set up.', 409);
   return hq.id;
 }
-/** Razorpay pays into HQ's bank, so only HQ may collect from customers with it. */
-async function hqOnly(user: User) {
+/** Who sells, and so whose Razorpay takes the customer's money: HQ, or the branch's own. */
+async function sellerOf(user: User) {
   const hq = await hqId();
-  if (!isSuperAdmin(user) && user.franchiseId !== hq) throw new AppError('A branch takes cash or credit from its customers. Online payments go to HQ\'s bank.', 403);
-  return hq;
+  const seller = isSuperAdmin(user) ? hq : user.franchiseId;
+  if (!seller) throw new AppError('franchiseId required', 400);
+  return { hq, seller, collectorId: seller === hq ? null : seller };
+}
+async function activeKeys(collectorId: string | null) {
+  const keys = await keysOf(collectorId, true);
+  if (!keys) throw new AppError(collectorId ? 'Connect this branch\'s own Razorpay first (Accounts > Cash & Online).' : 'Online payment is not set up yet. Add the Razorpay keys on the server.', 503);
+  return keys;
+}
+/** The keys a payment was started with; a payment made with test keys is never read with live ones. */
+async function keysFor(row: OnlinePayment) {
+  const keys = await keysOf(row.collectorId);
+  return keys && modeOf(keys) === row.mode ? keys : null;
 }
 
 export class OnlinePaymentService {
-  static config() {
-    return { enabled: isConfigured(), mode: isConfigured() ? razorpayMode() : null, webhook: webhookReady() };
+  /** HQ's Razorpay (a branch pays HQ with it), or the one that takes money from this user's customers. */
+  static async config(user: User, ownCustomers = false) {
+    const collectorId = ownCustomers ? (await sellerOf(user)).collectorId : null;
+    const keys = await keysOf(collectorId, true);
+    return { enabled: !!keys, mode: keys ? modeOf(keys) : null, webhook: !!keys?.webhookSecret, branch: !!collectorId };
   }
 
   /** Works out the amount on the server and opens a Razorpay payment for it. */
   static async start(user: User, input: { purpose?: unknown; order?: any; orderId?: unknown; bill?: any; invoiceId?: unknown; amount?: unknown; asLink?: unknown }) {
-    if (!isConfigured()) throw new AppError('Online payment is not set up yet. Add the Razorpay keys on the server.', 503);
     const purpose = input.purpose as Purpose;
-    let amount: number, franchiseId: string | null = null, targetId: string | null = null, payload: any = null, description: string;
+    let amount: number, franchiseId: string | null = null, collectorId: string | null = null, targetId: string | null = null, payload: any = null, description: string;
     let customer: { name?: string; contact?: string; email?: string } | undefined;
 
     if (purpose === 'FRANCHISE_ORDER') {
@@ -70,19 +84,21 @@ export class OnlinePaymentService {
       franchiseId = order.franchiseId; targetId = order.id;
       description = `Order ${order.orderNumber}`;
     } else if (purpose === 'COUNTER_BILL') {
-      franchiseId = await hqOnly(user);
+      const sale = await sellerOf(user);
+      franchiseId = sale.seller; collectorId = sale.collectorId;
+      await activeKeys(collectorId);
       payload = { ...(input.bill || {}), franchiseId, paymentMode: 'ONLINE', accountId: undefined, creditSale: false, paidAmount: Number.MAX_SAFE_INTEGER };
       amount = await this.quoteBill(payload);
       description = 'Counter bill';
     } else if (purpose === 'INVOICE') {
-      const hq = await hqOnly(user);
+      const { hq, seller, collectorId: takes } = await sellerOf(user);
       const invoice = await prisma.invoice.findUnique({ where: { id: String(input.invoiceId || '') }, include: { order: { include: { customer: true } } } });
-      if (!invoice || (invoice.order.franchiseId && invoice.order.franchiseId !== hq)) throw new AppError('Invoice not found.', 404);
+      if (!invoice || (invoice.order.franchiseId || hq) !== seller) throw new AppError('Invoice not found.', 404);
       if (invoice.status === 'CANCELLED') throw new AppError('This invoice is cancelled.', 409);
       const due = Number((invoice.finalAmount - await FinanceService.getInvoicePaidAmount(prisma, invoice.id)).toFixed(2));
       amount = input.amount === undefined || input.amount === null || input.amount === '' ? due : Number(input.amount);
       if (!(amount > 0) || amount > due + 0.009) throw new AppError(due > 0.009 ? `Enter an amount up to ₹${due}.` : 'This invoice is already paid.', 400);
-      franchiseId = hq; targetId = invoice.id;
+      franchiseId = seller; collectorId = takes; targetId = invoice.id;
       description = `Invoice ${invoice.order.invoiceNum}`;
       const buyer = invoice.order.customer;
       if (buyer) customer = { name: buyer.name, contact: buyer.phone || undefined, email: buyer.email || undefined };
@@ -90,20 +106,21 @@ export class OnlinePaymentService {
       throw new AppError('Unknown online payment.', 400);
     }
 
+    const keys = await activeKeys(collectorId);
     const amountPaise = toPaise(amount);
     if (!(amountPaise >= 100)) throw new AppError('Online payment needs at least ₹1.', 400);
     const row = await prisma.onlinePayment.create({
-      data: { purpose, mode: razorpayMode(), amountPaise, franchiseId, targetId, payload: payload ? JSON.parse(JSON.stringify(payload)) : undefined, description, createdById: user.userId, createdBy: nameOf(user) },
+      data: { purpose, mode: modeOf(keys), amountPaise, franchiseId, collectorId, targetId, payload: payload ? JSON.parse(JSON.stringify(payload)) : undefined, description, createdById: user.userId, createdBy: nameOf(user) },
     });
     try {
       if (input.asLink === true && purpose === 'INVOICE') {
-        const link = await razorpay().createLink({ amount: amountPaise, description, referenceId: row.id, customer });
+        const link = await razorpay(keys).createLink({ amount: amountPaise, description, referenceId: row.id, customer });
         const saved = await prisma.onlinePayment.update({ where: { id: row.id }, data: { paymentLinkId: link.id, paymentLinkUrl: link.short_url } });
         return view(saved);
       }
-      const order = await razorpay().createOrder({ amount: amountPaise, receipt: row.id, notes: { source: 'ERP', purpose } });
+      const order = await razorpay(keys).createOrder({ amount: amountPaise, receipt: row.id, notes: { source: 'ERP', purpose } });
       const saved = await prisma.onlinePayment.update({ where: { id: row.id }, data: { razorpayOrderId: order.id } });
-      return { ...view(saved), keyId: keyId(), razorpayOrderId: order.id, amountPaise };
+      return { ...view(saved), keyId: keys.keyId, razorpayOrderId: order.id, amountPaise };
     } catch (error) {
       await prisma.onlinePayment.update({ where: { id: row.id }, data: { status: 'CLOSED', problem: messageOf(error) } });
       throw error;
@@ -131,7 +148,8 @@ export class OnlinePaymentService {
   static async confirm(user: User, id: string, input: { razorpayPaymentId?: unknown; razorpaySignature?: unknown }) {
     const row = await this.owned(user, id);
     const paymentId = typeof input.razorpayPaymentId === 'string' ? input.razorpayPaymentId : '';
-    if (!row.razorpayOrderId || !paymentId || !validCheckoutSignature(row.razorpayOrderId, paymentId, input.razorpaySignature)) {
+    const keys = await keysFor(row);
+    if (!keys || !row.razorpayOrderId || !paymentId || !validCheckoutSignature(keys, row.razorpayOrderId, paymentId, input.razorpaySignature)) {
       throw new AppError('Payment could not be verified.', 400);
     }
     return view(await this.accept(row, paymentId));
@@ -143,29 +161,29 @@ export class OnlinePaymentService {
   }
 
   static async check(row: OnlinePayment): Promise<OnlinePayment> {
-    if (row.mode !== razorpayMode()) return row;
     if (row.status === 'PAID') return this.post(row.id);
-    if (row.status !== 'CREATED') return row;
+    const keys = await keysFor(row);
+    if (row.status !== 'CREATED' || !keys) return row;
     if (row.paymentLinkId) {
-      const link = await razorpay().link(row.paymentLinkId);
+      const link = await razorpay(keys).link(row.paymentLinkId);
       const paid = link.payments.find(p => p.status === 'captured' || p.status === 'authorized');
       if (paid) return this.accept(row, paid.payment_id, true);
       if (link.status === 'cancelled' || link.status === 'expired') return prisma.onlinePayment.update({ where: { id: row.id }, data: { status: 'CLOSED' } });
       return row;
     }
     if (!row.razorpayOrderId) return row;
-    const paid = (await razorpay().orderPayments(row.razorpayOrderId)).find(p => p.status === 'captured' || p.status === 'authorized');
+    const paid = (await razorpay(keys).orderPayments(row.razorpayOrderId)).find(p => p.status === 'captured' || p.status === 'authorized');
     return paid ? this.accept(row, paid.id) : row;
   }
 
-  /** From Razorpay's webhook. Payments the ERP did not start (the website's) are ignored. */
-  static async fromWebhook(event: any): Promise<boolean> {
+  /** From the webhook of one Razorpay account. Payments the ERP did not start with it (the website's) are ignored. */
+  static async fromWebhook(event: any, collectorId: string | null = null): Promise<boolean> {
     const payment = event?.payload?.payment?.entity;
     const linkId = event?.payload?.payment_link?.entity?.id;
     if (!payment?.id || !['payment.captured', 'order.paid', 'payment_link.paid'].includes(event?.event)) return false;
     const row = linkId ? await prisma.onlinePayment.findUnique({ where: { paymentLinkId: linkId } })
       : payment.order_id ? await prisma.onlinePayment.findUnique({ where: { razorpayOrderId: payment.order_id } }) : null;
-    if (!row || row.mode !== razorpayMode()) return false;
+    if (!row || row.collectorId !== collectorId || !(await keysFor(row))) return false;
     await this.accept(row, payment.id, !!linkId);
     return true;
   }
@@ -173,16 +191,17 @@ export class OnlinePaymentService {
   /** Marks the money as received once Razorpay itself confirms it, then books it. */
   private static async accept(row: OnlinePayment, paymentId: string, viaLink = false): Promise<OnlinePayment> {
     if (row.status === 'POSTED' || row.status === 'REFUNDED') return row;
-    if (row.mode !== razorpayMode()) throw new AppError('This payment was started with other Razorpay keys.', 409);
-    let payment: RzpPayment = await razorpay().payment(paymentId);
+    const keys = await keysFor(row);
+    if (!keys) throw new AppError('This payment was started with other Razorpay keys.', 409);
+    let payment: RzpPayment = await razorpay(keys).payment(paymentId);
     if (viaLink) {
-      const link = await razorpay().link(row.paymentLinkId!);
+      const link = await razorpay(keys).link(row.paymentLinkId!);
       if (!link.payments.some(p => p.payment_id === payment.id)) throw new AppError('Payment does not belong to this link.', 400);
     } else if (payment.order_id !== row.razorpayOrderId) {
       throw new AppError('Payment does not belong to this order.', 400);
     }
     if (payment.amount !== row.amountPaise || payment.currency !== 'INR') throw new AppError('The paid amount does not match.', 409);
-    if (payment.status === 'authorized') payment = await razorpay().capture(payment.id, row.amountPaise);
+    if (payment.status === 'authorized') payment = await razorpay(keys).capture(payment.id, row.amountPaise);
     if (payment.status !== 'captured') throw new AppError(`The payment is ${payment.status}, not completed.`, 409);
     await prisma.onlinePayment.updateMany({
       where: { id: row.id, status: { in: ['CREATED', 'CLOSED'] } },
@@ -245,7 +264,7 @@ export class OnlinePaymentService {
       if (!claimed.count) return;
       const row = await prisma.onlinePayment.findUniqueOrThrow({ where: { id } });
       try {
-        const account = await operationAccount('ONLINE');
+        const account = await operationAccount('ONLINE', row.collectorId);
         const expense = await FinanceService.addExpense({
           franchiseId: account!.franchiseId, category: 'Payment Gateway Charges', payee: 'Razorpay', amount: rupees(row.feePaise!), isPaidImmediately: true,
           accountId: account!.id, paymentMode: 'ONLINE', description: `Fee on ${row.razorpayPaymentId} (${row.resultNumber})`, createdBy: 'RAZORPAY',
@@ -272,16 +291,18 @@ export class OnlinePaymentService {
       prisma.onlinePayment.count({ where }),
       prisma.onlinePayment.count({ where: { ...scope, status: 'PAID' } }),
     ]);
-    return { items: rows.map(view), total, page, pageSize, problems };
+    const names = new Map((await prisma.franchise.findMany({ where: { id: { in: rows.flatMap(r => r.collectorId || []) } }, select: { id: true, name: true } })).map(f => [f.id, f.name]));
+    return { items: rows.map(r => ({ ...view(r), collectedBy: r.collectorId ? names.get(r.collectorId) || 'Branch' : 'HQ' })), total, page, pageSize, problems };
   }
 
   /** Gives the whole amount back through Razorpay, then takes the receipt out of the books. */
   static async refund(user: User, id: string) {
-    if (!isSuperAdmin(user)) throw new AppError('Only HQ can refund an online payment.', 403);
-    const row = await prisma.onlinePayment.findUnique({ where: { id } });
-    if (!row) throw new AppError('Online payment not found.', 404);
+    const row = await this.owned(user, id);
+    // A branch gives back what its own Razorpay took; what it paid HQ is HQ's to refund.
+    if (!isSuperAdmin(user) && !row.collectorId) throw new AppError('Only HQ can refund this payment.', 403);
     if (row.status === 'REFUNDED') return view(row);
-    if (row.mode !== razorpayMode()) throw new AppError('This payment was taken with other Razorpay keys.', 409);
+    const keys = await keysFor(row);
+    if (!keys) throw new AppError('This payment was taken with other Razorpay keys.', 409);
     if (!['PAID', 'POSTED'].includes(row.status) || !row.razorpayPaymentId) throw new AppError('There is no received payment to refund.', 409);
     if (row.status === 'POSTED' && row.purpose === 'COUNTER_BILL') throw new AppError('The goods were billed. Enter a Sales Return for this bill instead.', 409);
     const receipt = await prisma.payment.findUnique({ where: { idempotencyKey: `rzp:${id}` } });
@@ -293,11 +314,11 @@ export class OnlinePaymentService {
     let refundId = row.refundId;
     if (claimed.count || refundId === 'STARTED') {
       // A refund whose answer was lost shows on the payment: never refund twice.
-      const now = await razorpay().payment(row.razorpayPaymentId);
+      const now = await razorpay(keys).payment(row.razorpayPaymentId);
       if ((now.amount_refunded || 0) >= row.amountPaise) refundId = 'refunded';
       else {
         try {
-          refundId = (await razorpay().refund(row.razorpayPaymentId, row.amountPaise, row.id)).id;
+          refundId = (await razorpay(keys).refund(row.razorpayPaymentId, row.amountPaise, row.id)).id;
         } catch (error) {
           await prisma.onlinePayment.update({ where: { id }, data: { problem: `Refund not confirmed: ${messageOf(error)}` } });
           throw error;
@@ -315,10 +336,18 @@ export class OnlinePaymentService {
 
   /** Catches payments whose browser closed and whose webhook never came. */
   static async sweep() {
-    if (!isConfigured()) return;
+    const branches = await prisma.branchRazorpay.findMany({ select: { franchiseId: true } });
+    for (const collectorId of [null, ...branches.map(b => b.franchiseId)]) {
+      try { await this.sweepOne(collectorId); } catch (error) { console.warn('[razorpay] sweep of one account failed:', messageOf(error)); }
+    }
+  }
+
+  private static async sweepOne(collectorId: string | null) {
+    const keys = await keysOf(collectorId);
+    if (!keys) return;
     const rows = await prisma.onlinePayment.findMany({
       where: {
-        mode: razorpayMode(),
+        collectorId, mode: modeOf(keys),
         OR: [
           { status: 'PAID', problem: null },
           { status: 'CREATED', paymentLinkId: null, createdAt: { gt: new Date(Date.now() - 24 * 3600_000), lt: new Date(Date.now() - 120_000) } },

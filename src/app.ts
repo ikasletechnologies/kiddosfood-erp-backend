@@ -97,7 +97,7 @@ app.use('/api/bulk-import', express.json({ limit: '2mb' }));
 // The signature on a store message covers the exact bytes sent.
 app.use('/api/store', express.json({ limit: '1mb', verify: (req, _res, buf) => { (req as any).rawBody = buf.toString('utf8'); } }));
 app.post('/api/courier/updates', express.json({ limit: '1mb' }), shippingWebhook);
-app.post('/api/razorpay/webhook', express.raw({ type: '*/*', limit: '1mb' }), razorpayWebhook);
+app.post(['/api/razorpay/webhook', '/api/razorpay/webhook/:franchiseId'], express.raw({ type: '*/*', limit: '1mb' }), razorpayWebhook);
 app.use(express.json());
 
 app.use(requestLog);

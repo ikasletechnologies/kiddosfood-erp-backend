@@ -149,6 +149,7 @@ model CustomerLedger {
 }
 
 model Franchise {
+  razorpay           BranchRazorpay?
   id                 String             @id @default(uuid())
   name               String
   location           String
@@ -3340,6 +3341,20 @@ model ShippingWebhookEvent {
 /// from what is saved here, only after Razorpay confirms the payment.
 /// status: CREATED (waiting) -> PAID (money taken, not yet in the books)
 /// -> POSTED (in the books). REFUNDED and CLOSED are final.
+/// A branch's own Razorpay account: money from its customers goes to its own bank.
+/// HQ's keys stay in the server's environment. Secrets are encrypted (field-crypto).
+model BranchRazorpay {
+  franchiseId   String    @id
+  keyId         String
+  keySecret     String
+  webhookSecret String?
+  active        Boolean   @default(true)
+  updatedBy     String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+  franchise     Franchise @relation(fields: [franchiseId], references: [id], onDelete: Cascade)
+}
+
 model OnlinePayment {
   id                String    @id @default(uuid())
   purpose           String
@@ -3347,6 +3362,8 @@ model OnlinePayment {
   mode              String
   amountPaise       Int
   franchiseId       String?
+  /// The branch whose own Razorpay takes this money; empty = HQ's.
+  collectorId       String?
   targetId          String?
   payload           Json?
   description       String
