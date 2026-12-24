@@ -1,3 +1,4 @@
+import { ledgerTotals } from '../../utils/ledger-totals.util';
 import prisma from '../../lib/prisma';
 import { createOrderItemUnitResolver } from '../../utils/order-item-unit.util';
 
@@ -236,8 +237,8 @@ export class CustomerService {
 
   /**
    * Bulk per-customer ledger totals for the Customer Ledger list page — avoids an
-   * N+1 call per customer to the party-statement report. DEBIT = sale/invoice
-   * (increases what the customer owes), CREDIT = payment received (reduces it).
+   * N+1 call per customer to the party-statement report. A refund or a
+   * cancelled receipt comes off what was paid; it is not a new sale.
    */
   static async getLedgerSummary(franchiseId?: string) {
     const customers = await prisma.customer.findMany({
@@ -246,12 +247,7 @@ export class CustomerService {
     });
 
     return customers.map((c) => {
-      let totalSales = 0;
-      let totalPaid = 0;
-      for (const entry of c.ledgerEntries) {
-        if (entry.type === 'DEBIT') totalSales += entry.amount;
-        else totalPaid += entry.amount;
-      }
+      const { billed: totalSales, settled: totalPaid } = ledgerTotals(c.ledgerEntries, 'DEBIT');
       return {
         customerId: c.id,
         totalSales,

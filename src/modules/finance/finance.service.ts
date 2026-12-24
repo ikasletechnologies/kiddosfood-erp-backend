@@ -206,6 +206,7 @@ import { assertCanActOnFranchise, ownerKeyOf, requirePositiveAmount, isSuperAdmi
 import { resolvePaymentFlow, isPostedPayment } from './payment-flow';
 import { takeOnlineOrderForBilling } from '../online-store/online-order-billing';
 import { booksWhere, vendorBalances } from './books-scope';
+import { ledgerOrigins, ledgerSide } from '../../utils/ledger-totals.util';
 import { nextFreeNumber } from '../../utils/free-number.util';
 import { lockVendor, postVendorLedger, readBillOutstanding, syncVendorSettlement } from '../procurement/vendor-settlement';
 import { applyInvoiceReceiptToOrder, freeOrderStockForBilling, franchiseOrderOfInvoice, matchOrderToInvoice, postFranchiseLedger, syncFranchiseOrderPaid } from '../franchise/franchise-order-billing';
@@ -507,12 +508,14 @@ export class FinanceService {
 
     const books = await booksWhere(filters.franchiseId);
 
-    // 1. Revenue
+    // 1. Revenue — a sale counts from the day it is invoiced, paid or not (the
+    // same sales as the Sales and GST reports). Money still to come is in the
+    // customer's balance, not missing from the profit.
     const sales = await prisma.invoice.findMany({
       where: {
-        status: 'PAID',
+        status: { not: 'CANCELLED' },
         ...(start || end ? { createdAt: dateQuery } : {}),
-        order: filters.franchiseId ? { franchiseId: filters.franchiseId } : undefined
+        order: finalSaleWhere(filters.franchiseId ? { franchiseId: filters.franchiseId } : {})
       },
       include: { order: { include: { orderItems: { include: { product: { include: { recipe: { include: { recipeItems: { include: { inventoryItem: { include: { vendors: true } } } } } } } } } } } } }
     });
@@ -4650,6 +4653,7 @@ export class FinanceService {
       particular: string;
       paymentType: string;
       debit: number;
+      side?: 'BILLED' | 'SETTLED';
       credit: number;
       total: number;
       partyName?: string;
@@ -4814,6 +4818,11 @@ export class FinanceService {
         }
 
         if (ledgers.length > 0) {
+          // What a reversal reverses may have been posted before this period.
+          const reversed = ledgers.filter(l => l.referenceType === 'ADJUSTMENT' && l.referenceId).map(l => l.referenceId!);
+          const origins = ledgerOrigins(reversed.length
+            ? await prisma.customerLedger.findMany({ where: { customerId: partyId, referenceId: { in: reversed } } })
+            : []);
           // The opening balance is already the first row above.
           for (const l of ledgers.filter(l => l.referenceType !== 'OPENING_BALANCE' || openingBal === 0)) {
             rawTxns.push({
@@ -4824,7 +4833,8 @@ export class FinanceService {
               paymentType: l.paymentMode || '—',
               debit: l.type === 'DEBIT' ? l.amount : 0,
               credit: l.type === 'CREDIT' ? l.amount : 0,
-              total: l.amount
+              total: l.amount,
+              side: ledgerSide(l, 'DEBIT', origins)
             });
           }
         } else {
@@ -4925,6 +4935,11 @@ export class FinanceService {
         }
 
         if (ledgers.length > 0) {
+          // What a reversal reverses may have been posted before this period.
+          const reversed = ledgers.filter(l => l.referenceType === 'ADJUSTMENT' && l.referenceId).map(l => l.referenceId!);
+          const origins = ledgerOrigins(reversed.length
+            ? await prisma.vendorLedger.findMany({ where: { vendorId: partyId, referenceId: { in: reversed } } })
+            : []);
           // The opening balance is already the first row above.
           for (const l of ledgers.filter(l => l.referenceType !== 'OPENING_BALANCE' || openingBal === 0)) {
             const isCredit = l.type === 'CREDIT';
@@ -4937,7 +4952,8 @@ export class FinanceService {
               paymentType: l.paymentMode || '—',
               debit: isDebit ? l.amount : 0,
               credit: isCredit ? l.amount : 0,
-              total: l.amount
+              total: l.amount,
+              side: ledgerSide(l, 'CREDIT', origins)
             });
           }
         } else {
@@ -5135,12 +5151,21 @@ export class FinanceService {
 
     const transactions = rawTxns.map(t => {
       if (accountingType === 'RECEIVABLE') {
-        totalSale += t.debit;
-        totalMoneyIn += t.credit;
+        // A refund or a reversed receipt comes off the money in, not onto sales.
+        if (t.side === 'SETTLED') totalMoneyIn += t.credit - t.debit;
+        else if (t.side === 'BILLED') totalSale += t.debit - t.credit;
+        else {
+          totalSale += t.debit;
+          totalMoneyIn += t.credit;
+        }
         runningBalance += t.debit - t.credit;
       } else {
-        totalPurchase += t.credit;
-        totalMoneyOut += t.debit;
+        if (t.side === 'SETTLED') totalMoneyOut += t.debit - t.credit;
+        else if (t.side === 'BILLED') totalPurchase += t.credit - t.debit;
+        else {
+          totalPurchase += t.credit;
+          totalMoneyOut += t.debit;
+        }
         runningBalance += t.credit - t.debit;
       }
 
@@ -5865,7 +5890,8 @@ export class FinanceService {
       prisma.returnOrder.findMany({
         where: {
           ...(franchiseId ? { franchiseId } : {}),
-          status: { notIn: ['REJECTED'] },
+          // Same returns as the Profit & Loss: one still waiting for approval has not come back.
+          status: { in: ['APPROVED', 'COMPLETED'] },
           ...dateFilter
         },
         include: {
@@ -5952,6 +5978,7 @@ export class FinanceService {
       taxPayable: number;
       mfgCost: number;
       consumptionCost: number;
+      costOfSales: number;
       netProfitLoss: number;
       quantitySold: number;
       quantityPurchased: number;
@@ -5973,6 +6000,7 @@ export class FinanceService {
           taxPayable: 0,
           mfgCost: 0,
           consumptionCost: 0,
+          costOfSales: 0,
           netProfitLoss: 0,
           quantitySold: 0,
           quantityPurchased: 0
@@ -6000,7 +6028,8 @@ export class FinanceService {
       }
     }
 
-    // 2. Process Sales (Orders)
+    // 2. Process Sales (Orders), at the same cost as the Profit & Loss
+    const invItemMap = new Map(inventoryItems.map(i => [i.sku, i]));
     for (const order of orders) {
       for (const item of order.orderItems) {
         const name = item.product?.name || 'Unknown Item';
@@ -6012,6 +6041,7 @@ export class FinanceService {
         entry.sale += lineTotal;
         entry.taxPayable += tax;
         entry.quantitySold += qty;
+        entry.costOfSales += resolveOrderItemCost(item, invItemMap).cost;
 
         // Recipe-based raw material consumption tracking
         if (item.product?.recipe && item.product.recipe.recipeItems?.length) {
@@ -6031,6 +6061,7 @@ export class FinanceService {
         const entry = getOrCreate(item.productName || 'Unknown Item');
         const amt = Number(item.totalAmount ?? ((item.quantity || 0) * (item.rate || 0)));
         entry.saleReturn += amt;
+        entry.costOfSales -= item.costReversal || 0;
       }
     }
 
@@ -6103,15 +6134,9 @@ export class FinanceService {
 
         const netRevenue = sale - saleReturn;
 
-        let costOfItem = 0;
-        if (mfgCost > 0) {
-          costOfItem = mfgCost;
-        } else if (consumptionCost > 0) {
-          costOfItem = consumptionCost;
-        } else if (purchase > 0 || openingStock > 0) {
-          const cogs = openingStock + (purchase - purchaseReturn) - closingStock;
-          costOfItem = cogs > 0 ? cogs : Math.max(0, purchase - purchaseReturn);
-        }
+        // Only what was sold costs anything here. Stock bought, made or still
+        // on the shelf is not a loss.
+        const costOfItem = Number(row.costOfSales.toFixed(2));
 
         const netProfitLoss = Number((netRevenue - costOfItem).toFixed(2));
 

@@ -1,3 +1,4 @@
+import { ledgerTotals } from '../../utils/ledger-totals.util';
 import prisma from '../../lib/prisma';
 import { InventoryService } from '../inventory/inventory.service';
 import { isPOReceiptEligible, savedPOStatus, RECEIPT_READY_PO_STATUSES } from './po-receipt-status';
@@ -309,7 +310,7 @@ export class ProcurementService {
         franchise: { select: { id: true, name: true } },
         _count: { select: { orders: true } },
         suppliedMaterials: { include: { material: true } },
-        ledgerEntries: { select: { type: true, amount: true, referenceType: true } },
+        ledgerEntries: { select: { type: true, amount: true, referenceType: true, referenceId: true } },
         orders: {
           include: {
             poItems: { include: { inventoryItem: true } },
@@ -354,28 +355,8 @@ export class ProcurementService {
         entries.push(newEntry as any);
       }
       
-      const totalPayments = entries
-        .filter(e => e.type === 'DEBIT' && e.referenceType === 'PAYMENT')
-        .reduce((s, e) => s + (e.amount || 0), 0);
-
-      const totalReturns = entries
-        .filter(e => e.type === 'DEBIT' && e.referenceType === 'RETURN')
-        .reduce((s, e) => s + (e.amount || 0), 0);
-
-      const totalPurchased = entries
-        .filter(e => e.type === 'CREDIT' && e.referenceType === 'PURCHASE')
-        .reduce((s, e) => s + (e.amount || 0), 0);
-      
-      const manualCredits = entries
-        .filter(e => e.type === 'CREDIT' && (e.referenceType === 'ADJUSTMENT' || e.referenceType === 'OPENING_BALANCE'))
-        .reduce((s, e) => s + (e.amount || 0), 0);
-      
-      const manualDebits = entries
-        .filter(e => e.type === 'DEBIT' && (e.referenceType === 'ADJUSTMENT' || e.referenceType === 'ADVANCE' || e.referenceType === 'OPENING_BALANCE'))
-        .reduce((s, e) => s + (e.amount || 0), 0);
-
-      const totalOwedByUs = totalPurchased + manualCredits;
-      const totalPaidToThem = totalPayments + totalReturns + manualDebits;
+      // A cancelled payment comes off what we paid; it is not a new purchase.
+      const { billed: totalOwedByUs, settled: totalPaidToThem, payments: totalPayments } = ledgerTotals(entries, 'CREDIT');
 
       // Single source of truth for balance/due/advance
       const balance = entries.reduce((acc, e) => acc + (e.type === 'CREDIT' ? e.amount : -e.amount), 0);
@@ -452,28 +433,8 @@ export class ProcurementService {
       entries.push(newEntry);
     }
 
-    const totalPayments = entries
-      .filter(e => e.type === 'DEBIT' && e.referenceType === 'PAYMENT')
-      .reduce((s, e) => s + (e.amount || 0), 0);
-
-    const totalReturns = entries
-      .filter(e => e.type === 'DEBIT' && e.referenceType === 'RETURN')
-      .reduce((s, e) => s + (e.amount || 0), 0);
-
-    const totalPurchased = entries
-      .filter(e => e.type === 'CREDIT' && e.referenceType === 'PURCHASE')
-      .reduce((s, e) => s + (e.amount || 0), 0);
-    
-    const manualCredits = entries
-      .filter(e => e.type === 'CREDIT' && (e.referenceType === 'ADJUSTMENT' || e.referenceType === 'OPENING_BALANCE'))
-      .reduce((s, e) => s + (e.amount || 0), 0);
-    
-    const manualDebits = entries
-      .filter(e => e.type === 'DEBIT' && (e.referenceType === 'ADJUSTMENT' || e.referenceType === 'ADVANCE' || e.referenceType === 'OPENING_BALANCE'))
-      .reduce((s, e) => s + (e.amount || 0), 0);
-
-    const totalOwedByUs = totalPurchased + manualCredits;
-    const totalPaidToThem = totalPayments + totalReturns + manualDebits;
+    // A cancelled payment comes off what we paid; it is not a new purchase.
+    const { billed: totalOwedByUs, settled: totalPaidToThem, payments: totalPayments, returns: totalReturns } = ledgerTotals(entries, 'CREDIT');
 
     const balance = entries.reduce((acc, e) => acc + (e.type === 'CREDIT' ? e.amount : -e.amount), 0);
     const rawAdvance = balance < 0 ? -balance : 0;
