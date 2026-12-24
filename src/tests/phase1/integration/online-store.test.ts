@@ -94,10 +94,10 @@ test('pack and ship: the invoice is what was paid, the lot goes down, the bank g
   const a = await packet(10, 5), b = await packet(10, 18);
   const web = webOrder([{ sku: a.sku, quantity: 3, unitPrice: 99 }, { sku: b.sku, quantity: 1, unitPrice: 149.5 }], { discount: 33.33, deliveryFee: 40 });
   const { body } = await post({ event: 'ORDER', order: web });
-  await assert.rejects(OnlineOrderService.ship(body.id, {}, admin), /Only packed/);
+  await assert.rejects(OnlineOrderService.ship(body.id, { accountId: bank.id }, admin), /Only packed/);
   await OnlineOrderService.pack(body.id, admin);
   bank = await prisma.account.findUniqueOrThrow({ where: { id: bank.id } });
-  const shipped = await OnlineOrderService.ship(body.id, { courierName: 'DTDC', trackingNumber: 'T123' }, admin);
+  const shipped = await OnlineOrderService.ship(body.id, { accountId: bank.id, courierName: 'DTDC', trackingNumber: 'T123' }, admin);
   assert.equal(shipped.status, 'SHIPPED');
   assert.equal(shipped.storeStatus, 'SHIPPED');
   assert.deepEqual(heard.map(h => [h.status, h.trackingNumber]), [['PROCESSING', null], ['SHIPPED', 'T123']]);
@@ -114,7 +114,7 @@ test('pack and ship: the invoice is what was paid, the lot goes down, the bank g
   assert.equal(payments.reduce((s, p) => s + p.paidAmount, 0), web.total);
   assert.deepEqual(payments.map(p => [p.accountId, p.transactionRef]), [[bank.id, 'pay_test']]);
   assert.equal((await prisma.account.findUniqueOrThrow({ where: { id: bank.id } })).balance, bank.balance + web.total);
-  await assert.rejects(OnlineOrderService.ship(body.id, {}, admin), /shipped/);
+  await assert.rejects(OnlineOrderService.ship(body.id, { accountId: bank.id }, admin), /shipped/);
   const done = await OnlineOrderService.deliver(body.id, admin);
   assert.deepEqual([done.status, done.storeStatus], ['DELIVERED', 'DELIVERED']);
 });
@@ -123,7 +123,7 @@ test('two people shipping the same order make one invoice', async () => {
   const p = await packet(5);
   const { body } = await post({ event: 'ORDER', order: webOrder([{ sku: p.sku, quantity: 2, unitPrice: 50 }]) });
   await OnlineOrderService.pack(body.id, admin);
-  const results = await Promise.allSettled([OnlineOrderService.ship(body.id, {}, admin), OnlineOrderService.ship(body.id, {}, admin)]);
+  const results = await Promise.allSettled([OnlineOrderService.ship(body.id, { accountId: bank.id }, admin), OnlineOrderService.ship(body.id, { accountId: bank.id }, admin)]);
   assert.equal(results.filter(r => r.status === 'fulfilled').length, 1);
   assert.equal(await p.free(), 3);
 });
@@ -178,7 +178,7 @@ test('a cancel on the website gives the stock back; after shipping it asks for a
   const late = webOrder([{ sku: p.sku, quantity: 4, unitPrice: 50 }]);
   const { body: second } = await post({ event: 'ORDER', order: late });
   await OnlineOrderService.pack(second.id, admin);
-  await OnlineOrderService.ship(second.id, {}, admin);
+  await OnlineOrderService.ship(second.id, { accountId: bank.id }, admin);
   await post({ event: 'CANCEL', orderId: late.id });
   const after = await prisma.onlineOrder.findUniqueOrThrow({ where: { id: second.id } });
   assert.equal(after.status, 'SHIPPED');
@@ -203,7 +203,7 @@ test('when the website is down, shipping still works and the status is sent late
   const { body } = await post({ event: 'ORDER', order: webOrder([{ sku: p.sku, quantity: 1, unitPrice: 50 }]) });
   await OnlineOrderService.pack(body.id, admin);
   refuse = { status: 500, message: 'Down' };
-  const shipped = await OnlineOrderService.ship(body.id, {}, admin);
+  const shipped = await OnlineOrderService.ship(body.id, { accountId: bank.id }, admin);
   assert.deepEqual([shipped.status, shipped.storeStatus, shipped.syncError], ['SHIPPED', 'PROCESSING', 'Down']);
   refuse = null;
   await OnlineOrderService.syncStatuses();
@@ -218,7 +218,7 @@ test('a branch customer with the same phone is not taken over', async () => {
   const p = await packet(10);
   const { body } = await post({ event: 'ORDER', order: webOrder([{ sku: p.sku, quantity: 1, unitPrice: 50 }], { phone }) });
   await OnlineOrderService.pack(body.id, admin);
-  const shipped = await OnlineOrderService.ship(body.id, {}, admin);
+  const shipped = await OnlineOrderService.ship(body.id, { accountId: bank.id }, admin);
   const invoice = await prisma.order.findUniqueOrThrow({ where: { id: shipped.erpOrderId! } });
   assert.notEqual(invoice.customerId, theirs.id);
 });

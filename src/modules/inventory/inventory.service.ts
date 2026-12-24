@@ -1274,11 +1274,14 @@ export class InventoryService {
    * number, dates and cost come along. What was never in a lot arrives as
    * plain stock. `quantity` is in the sender's stock unit.
    */
-  static async receiveIssuedLots(tx: any, data: { toItemId: string; fromItemId: string; quantity: number; type: string; referenceType: string; referenceId: string; note?: string; userId?: string; warehouseId?: string; /** When the goods left under another reference type than they arrive with. */ issueType?: string }) {
+  static async receiveIssuedLots(tx: any, data: { alreadyReceived?: number; toItemId: string; fromItemId: string; quantity: number; type: string; referenceType: string; referenceId: string; note?: string; userId?: string; warehouseId?: string; /** When the goods left under another reference type than they arrive with. */ issueType?: string }) {
     const common = { itemId: data.toItemId, type: data.type, referenceType: data.referenceType, referenceId: data.referenceId, note: data.note, userId: data.userId, warehouseId: data.warehouseId };
     let left = data.quantity;
+    let skip = data.alreadyReceived || 0;
     for (const layer of await this.issuedLots(tx, data.fromItemId, data.issueType || data.referenceType, data.referenceId)) {
-      const qty = Math.min(left, layer.qty);
+      const skipped = Math.min(skip, layer.qty);
+      skip -= skipped;
+      const qty = Math.min(left, layer.qty - skipped);
       if (qty <= 0.0000001) continue;
       const lot = layer.batchId ? await tx.inventoryBatch.findUnique({ where: { id: layer.batchId } }) : null;
       if (!lot) continue;

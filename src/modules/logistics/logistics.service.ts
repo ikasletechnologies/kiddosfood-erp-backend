@@ -109,6 +109,7 @@ export class LogisticsService {
       const scopeId = await FranchiseService.toInventoryScopeId(tx, data.fromBranchId);
       
       for (const item of data.items) {
+        if (!(item.quantity > 0) || !Number.isFinite(item.quantity)) throw new Error('Invalid shipment quantity');
         const sourceInv = await tx.inventoryItem.findFirst({
           where: { id: item.inventoryItemId, franchiseId: scopeId },
           include: { inventoryBatches: { where: { currentQty: { gt: 0 } } } }
@@ -207,13 +208,14 @@ export class LogisticsService {
       if (requestingUser.role !== 'SUPER_ADMIN' && transfer.fromBranchId !== requestingUser.franchiseId) {
         throw new Error('You are not authorized to dispatch a transfer that does not originate from your branch.');
       }
-      if (transfer.status !== 'PENDING') {
-        throw new Error(`Only PENDING transfers can be dispatched (current status: ${transfer.status}).`);
+      if (transfer.status !== 'PENDING' && transfer.status !== 'APPROVED') {
+        throw new Error(`Only pending or approved transfers can be dispatched (current status: ${transfer.status}).`);
       }
 
       const scopeId = await FranchiseService.toInventoryScopeId(tx, transfer.fromBranchId);
       
       for (const item of transfer.items) {
+        if (!(item.quantity > 0) || !Number.isFinite(item.quantity)) throw new Error('Invalid shipment quantity');
         const sourceInv = await tx.inventoryItem.findFirst({
           where: { id: item.inventoryItemId, franchiseId: scopeId }
         });
@@ -273,7 +275,7 @@ export class LogisticsService {
    * (nothing dispatched yet) or an already-COMPLETED one can't be
    * received/double-credited.
    */
-  static async completeTransfer(id: string, requestingUser: TokenPayload) {
+  static async completeTransfer(id: string, requestingUser: TokenPayload, received?: Record<string, number>) {
     const userId = requestingUser.userId;
     return prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "StockTransfer" WHERE id = ${id} FOR UPDATE`;
@@ -291,9 +293,26 @@ export class LogisticsService {
       }
       // HQ stock is kept without a franchise id, so goods sent to HQ must land there too.
       const scopeId = await FranchiseService.toInventoryScopeId(tx, transfer.toBranchId);
+      // Cumulative quantities make a retried partial receipt safe.
+      if (received === undefined && transfer.items.some(i => i.receivedQty > 0)) {
+        throw new Error('Enter cumulative received quantities for the outstanding shipment');
+      }
+      if (received !== undefined && (!received || typeof received !== 'object' || Array.isArray(received)
+          || Object.keys(received).length !== transfer.items.length)) throw new Error('Enter every transfer line');
       const receipts = new Map<string, { toItemId: string; quantity: number }>();
+      const offsets = new Map<string, number>();
+      let complete = true;
 
       for (const item of transfer.items) {
+        const total = received === undefined ? item.quantity : received[item.id];
+        if (!Number.isFinite(total) || total < item.receivedQty || total > item.quantity) {
+          throw new Error('Received total must be between previously received and shipped quantities');
+        }
+        const added = total - item.receivedQty;
+        offsets.set(item.inventoryItemId, (offsets.get(item.inventoryItemId) || 0) + item.receivedQty);
+        if (total < item.quantity) complete = false;
+        if (!added) continue;
+        await tx.stockTransferItem.update({ where: { id: item.id }, data: { receivedQty: total } });
         // Find existing item in destination branch (by SKU, falling back to
         // name — a branch may already stock the same item under a
         // differently-generated SKU), or create it if not present.
@@ -333,16 +352,18 @@ export class LogisticsService {
         const receipt = receipts.get(item.inventoryItemId);
         receipts.set(item.inventoryItemId, {
           toItemId: destInv.id,
-          quantity: (receipt?.quantity || 0) + item.quantity,
+          quantity: (receipt?.quantity || 0) + added,
         });
       }
 
+      if (!receipts.size) throw new Error('No new quantity to receive');
       for (const [fromItemId, receipt] of receipts) {
         await InventoryService.receiveIssuedLots(tx, {
           toItemId: receipt.toItemId,
           fromItemId,
           type: 'TRANSFER_IN',
           quantity: receipt.quantity,
+          alreadyReceived: offsets.get(fromItemId),
           referenceType: 'TRANSFER',
           referenceId: transfer.id,
           note: `Received from branch ${transfer.fromBranchId}`,
@@ -352,7 +373,7 @@ export class LogisticsService {
 
       return tx.stockTransfer.update({
         where: { id },
-        data: { status: 'COMPLETED', approvedBy: userId },
+        data: { status: complete ? 'COMPLETED' : 'SHIPPED', approvedBy: userId },
         include: { items: { include: { inventoryItem: true } }, fromBranch: true, toBranch: true }
       });
     });
@@ -379,13 +400,7 @@ export class LogisticsService {
     });
   }
 
-  /**
-   * Goods currently "in transit": stock was already deducted from the source
-   * branch at initiation but hasn't been credited to the destination yet
-   * (that only happens at completeTransfer). Previously nothing surfaced this
-   * in-between state at all. This is a read-only visibility report — it does
-   * not change the underlying deduct-at-initiate/credit-at-complete lifecycle.
-   */
+  /** Outstanding goods issued at dispatch, less confirmed receipts. */
   static async getInTransit(franchiseId?: string) {
     const transfers = await prisma.stockTransfer.findMany({
       where: {
@@ -396,6 +411,9 @@ export class LogisticsService {
       orderBy: { createdAt: 'asc' }
     });
 
+    for (const transfer of transfers) {
+      transfer.items = transfer.items.map(i => ({ ...i, quantity: i.quantity - i.receivedQty })).filter(i => i.quantity > 0);
+    }
     const itemTotals = new Map<string, { name: string; sku: string; unit: string; quantity: number }>();
     for (const transfer of transfers) {
       for (const item of transfer.items) {

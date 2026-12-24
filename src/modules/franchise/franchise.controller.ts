@@ -214,10 +214,11 @@ export class FranchiseController {
         // The sender ships or cancels; only the receiver confirms receipt.
         if (!own) return res.status(403).json({ error: 'Access denied to this transfer' });
       }
-      const transfer = await LogisticsService.updateTransferStatus(req.params.id, status, user.userId);
+      if (status === 'COMPLETED' && req.body.received == null) throw new Error('Enter received quantities for every line');
+      const transfer = await LogisticsService.updateTransferStatus(req.params.id, status, user, req.body.received);
       res.json(transfer);
     } catch (error: any) {
-      res.status(500).json({ error: error.message });
+      res.status(400).json({ error: error.message });
     }
   }
 

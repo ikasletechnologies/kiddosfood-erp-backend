@@ -44,6 +44,7 @@ import { UserController } from './modules/users/user.controller';
 import { GRNController } from './modules/grn/grn.controller';
 import { VendorInvoiceController } from './modules/vendor-invoices/vendor-invoices.controller';
 import { FranchiseOrderController } from './modules/franchise/franchise-order.controller';
+import { HqReceiptService } from './modules/franchise/hq-receipt.service';
 import { GSTInvoiceService } from './modules/finance/gst-invoice.service';
 import { AccountController } from './modules/finance/account.controller';
 import { ChequeController } from './modules/finance/cheque.controller';
@@ -546,6 +547,15 @@ app.post('/api/franchise/requests', authenticate, authorizeRole(['SUPER_ADMIN', 
 app.post('/api/franchise/fulfill', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.fulfillRequest);
 app.get('/api/franchise/transfers', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getAllTransfers);
 app.patch('/api/franchise/transfers/:id', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.updateTransferStatus);
+// Purchase order and receipt copies of goods a branch got from HQ (read only).
+app.get('/api/franchise/hq-receipts', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), async (req, res, next) => {
+  try {
+    const { user } = req as any;
+    const q = req.query as Record<string, string>;
+    const franchiseId = user.role === 'SUPER_ADMIN' ? q.franchiseId : user.franchiseId || '__UNASSIGNED__';
+    res.json(await HqReceiptService.list({ franchiseId, search: q.search, page: q.page, pageSize: q.pageSize }));
+  } catch (e) { next(e); }
+});
 app.use('/api/franchise/:id/documents', FranchiseDocumentRoutes);
 app.get('/api/franchise/waiting-for-hq', authenticate, authorizeRole(['SUPER_ADMIN']), FranchiseController.getWaitingForHq);
 app.get('/api/franchise/product-requests', authenticate, authorizeRole(['SUPER_ADMIN', 'FRANCHISE_ADMIN']), FranchiseController.getProductRequests);

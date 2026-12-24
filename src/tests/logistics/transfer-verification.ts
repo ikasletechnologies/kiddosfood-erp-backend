@@ -37,7 +37,7 @@ async function verify() {
     console.log('✅ Transfer created.');
 
     // 3. Mark as SHIPPED (Deduct from HQ)
-    await LogisticsService.updateTransferStatus(transfer.id, 'SHIPPED', adminId);
+    await LogisticsService.updateTransferStatus(transfer.id, 'SHIPPED', { userId: adminId, role: 'SUPER_ADMIN' });
     const updatedHqItem = await prisma.inventoryItem.findUnique({ where: { id: hqItem.id } });
     if (!updatedHqItem || updatedHqItem.currentStock !== initialHqStock - 5) {
         throw new Error('Stock deduction at Source failed.');
@@ -45,7 +45,7 @@ async function verify() {
     console.log('✅ SHIPPED: Stock deducted from source branch successfully.');
 
     // 4. Mark as COMPLETED (Add to Destination)
-    await LogisticsService.updateTransferStatus(transfer.id, 'COMPLETED', adminId);
+    await LogisticsService.updateTransferStatus(transfer.id, 'COMPLETED', { userId: adminId, role: 'SUPER_ADMIN' });
     
     // Check destination stock
     const destItem = await prisma.inventoryItem.findFirst({

@@ -138,7 +138,7 @@ model CustomerLedger {
   customerId    String
   type          LedgerType
   amount        Float
-  paymentMode   PaymentMode
+  paymentMode   PaymentMode?
   referenceType CustomerLedgerRefType
   referenceId   String?
   accountId     String?
@@ -210,6 +210,9 @@ model Franchise {
 }
 
 model DailySettlement {
+  cashRefundTotal Float?
+  openingCash Float?
+  countedCash Float?
   id           String    @id @default(uuid())
   franchiseId  String
   businessDate DateTime
@@ -1120,6 +1123,7 @@ model StockTransfer {
 }
 
 model StockTransferItem {
+  receivedQty Float @default(0)
   id              String        @id @default(uuid())
   transferId      String
   inventoryItemId String

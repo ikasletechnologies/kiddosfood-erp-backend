@@ -234,7 +234,7 @@ export class PartyLedgerService {
       const txnType = { SALE: 'Sale Invoice', PAYMENT: 'Payment Received', RETURN: 'Sales Return / Credit', ADJUSTMENT: 'Adjustment / Reversal', OPENING_BALANCE: 'Opening Balance' }[l.referenceType] || l.referenceType;
       out.push({
         partyType: 'CUSTOMER', partyId: l.customerId, date: l.createdAt, seq: `${l.createdAt.toISOString()}-L-${l.id}`,
-        txnType, particular: l.note || txnType, voucherNo: voucher, paymentType: l.referenceType === 'PAYMENT' ? l.paymentMode : '—',
+        txnType, particular: l.note || txnType, voucherNo: voucher, paymentType: l.referenceType === 'PAYMENT' ? l.paymentMode ?? '—' : '—',
         debit: l.type === 'DEBIT' ? l.amount : 0, credit: l.type === 'CREDIT' ? l.amount : 0,
       });
     }

@@ -847,6 +847,7 @@ export class FranchiseOrderService {
         transactionRef: p.transactionRef,
         createdAt: p.createdAt,
         createdBy: p.createdBy,
+        approvedBy: p.approvedBy,
         accountName: p.account?.name || null
       })),
       ...fulfillment,
@@ -1043,7 +1044,7 @@ export class FranchiseOrderService {
 
 
   // ─── Payment ───────────────────────────────────────────────────────────
-  static async recordPayment(id: string, amount?: number, accountId?: string, paidBy?: string, isHqAdmin: boolean = false) {
+  static async recordPayment(id: string, amount?: number, accountId?: string, paidBy?: string, isHqAdmin: boolean = false, requestId?: string) {
     if (amount !== undefined && amount !== null) amount = requirePositiveAmount(amount, 'Payment amount');
     return prisma.$transaction(async (tx) => {
       // One payment at a time per order: two clicks must not pay twice.
@@ -1054,6 +1055,17 @@ export class FranchiseOrderService {
       });
       if (!order) throw new AppError('Order not found', 404);
       if (order.status === FranchiseOrderStatus.CANCELLED) throw new AppError('A cancelled order cannot be paid.', 409);
+
+      const key = requestId && !isHqAdmin ? `branch-pay:${id}:${requestId}` : undefined;
+      if (key) {
+        const prior = await tx.payment.findUnique({ where: { idempotencyKey: key } });
+        if (prior) {
+          if (prior.isCancelled || prior.accountId !== accountId || prior.paidAmount !== amount) {
+            throw new AppError('Payment request has changed. Refresh the order.', 409);
+          }
+          return tx.franchiseOrder.findUniqueOrThrow({ where: { id }, include: { items: { include: { product: true } }, franchise: true } });
+        }
+      }
 
       const existingPayments = await tx.payment.findMany({
         where: {
@@ -1085,7 +1097,7 @@ export class FranchiseOrderService {
         let hqAccount: any = null;
         if (accountId) {
           hqAccount = await tx.account.findUnique({ where: { id: accountId } });
-          if (!hqAccount || (hqAccount.franchiseId && hq && hqAccount.franchiseId !== hq.id)) {
+          if (!hqAccount || (hqAccount.franchiseId && hqAccount.franchiseId !== hq?.id)) {
             throw new Error('Selected payment account was not found or does not belong to HQ.');
           }
         } else {
@@ -1108,19 +1120,24 @@ export class FranchiseOrderService {
 
         const totalAmountToReceive = unapprovedPayments.reduce((sum, p) => sum + p.paidAmount, 0);
 
-        // 1. Credit HQ Account (INFLOW into selected HQ Cash/Bank/UPI account)
-        await AccountService.adjustBalance(tx, hqAccount.id, totalAmountToReceive, 'INFLOW');
-
-        // 2. Mark existing source payments as confirmed & received by HQ (Approved with HQ Account reference)
-        const unapprovedIds = unapprovedPayments.map(p => p.id);
-        await tx.payment.updateMany({
-          where: { id: { in: unapprovedIds } },
-          data: {
-            approvedBy: paidBy || 'HQ_ADMIN',
-            reversalOfPaymentId: hqAccount.id,
-            transactionRef: `HQ Receipt confirmed for order ${order.orderNumber} in ${hqAccount.name}`
-          }
+        if (amount != null && Math.round(amount * 100) !== Math.round(totalAmountToReceive * 100)) {
+          throw new AppError('Pending receipt amount changed. Refresh before confirming.', 409);
+        }
+        // Claim only still-pending payments. A concurrent cancellation must roll back this receipt.
+        const claimed = await tx.payment.updateMany({
+          where: { id: { in: unapprovedPayments.map(p => p.id) }, isCancelled: false, approvedBy: null },
+          data: { approvedBy: paidBy || 'HQ_ADMIN' }
         });
+        if (claimed.count !== unapprovedPayments.length) throw new AppError('Payments changed. Refresh before confirming.', 409);
+        await AccountService.adjustBalance(tx, hqAccount.id, totalAmountToReceive, 'INFLOW');
+        // Link each receipt to its source payment, never to the order or invoice a second time.
+        await tx.payment.createMany({ data: unapprovedPayments.map(payment => ({
+          accountId: hqAccount.id, paidAmount: payment.paidAmount, flow: 'IN' as const,
+          status: 'PAID', sourceModule: 'TRANSFER' as const, linkedDocType: 'TRANSFER' as const,
+          linkedDocId: payment.id, idempotencyKey: `hq-receipt:${payment.id}`,
+          paymentMode: hqAccount.type === 'BANK' ? 'BANK_TRANSFER' as const : hqAccount.type === 'UPI' ? 'UPI' as const : 'CASH' as const,
+          transactionRef: `HQ receipt for ${order.orderNumber}`, createdBy: paidBy || 'HQ_ADMIN'
+        })) });
 
         // 3. A part payment leaves the order part paid, confirmed or not.
         await syncFranchiseOrderPaid(tx, id);
@@ -1142,6 +1159,7 @@ export class FranchiseOrderService {
         }
 
         const requestedAmount = amount ?? balanceDue;
+        if (requestedAmount > balanceDue + 0.001) throw new AppError('Order balance changed. Refresh before paying.', 409);
         const payAmount = Math.min(requestedAmount, balanceDue);
         if (!(payAmount > 0)) {
           throw new Error('Payment amount must be greater than zero.');
@@ -1189,6 +1207,7 @@ export class FranchiseOrderService {
         // 4. Record SINGLE Source Payment (approvedBy is null until HQ confirms receipt)
         await tx.payment.create({
           data: {
+            idempotencyKey: key,
             paidAmount: payAmount,
             flow: 'OUT', // money leaves the franchise account (audit C-07)
             status: 'SUCCESS',

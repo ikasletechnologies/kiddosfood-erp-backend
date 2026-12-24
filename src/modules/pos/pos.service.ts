@@ -269,7 +269,7 @@ export class POSService {
                 customerId: updated.customerId,
                 type: 'DEBIT',
                 amount: updated.totalAmount,
-                paymentMode: 'CASH',
+                paymentMode: null,
                 referenceType: 'SALE',
                 referenceId: updated.id,
                 note: `POS Sale — Invoice #${updated.invoiceNum}`
@@ -764,7 +764,7 @@ export class POSService {
       
       // A credit sale with nothing collected now creates no Payment row and
       // moves no money — the invoice simply stays PENDING/outstanding.
-      if (receivedNow > 0) await FinanceService.createPayment({
+      const receipt = receivedNow > 0 ? await FinanceService.createPayment({
         tx,
         amount: receivedNow,
         flow: 'IN',
@@ -784,7 +784,7 @@ export class POSService {
         invoiceId: invoice.id,
         franchiseId: fid,
         createdBy: 'POS_CHECKOUT'
-      });
+      }) : null;
 
       // 3. Customer Ledger. Every sale to a real customer DEBITs the full bill
       // as a SALE (what the customer owes). Whatever was collected now is
@@ -799,7 +799,7 @@ export class POSService {
             customerId: data.customerId,
             type: 'DEBIT',
             amount: finalTotalAmount,
-            paymentMode: 'CASH',
+            paymentMode: receivedNow > 0 ? receipt?.paymentMode ?? null : null,
             referenceType: 'SALE',
             referenceId: order.id,
             note: isCreditSale
@@ -1133,8 +1133,9 @@ export class POSService {
         createdAt: dateRange,
         account: { franchiseId }
       },
-      select: { paidAmount: true }
+      select: { paidAmount: true, paymentMode: true }
     });
+    const cashRefundTotal = refundPayments.reduce((sum, p) => sum + (p.paymentMode === "CASH" ? p.paidAmount : 0), 0);
     const refundTotal = refundPayments.reduce((sum, p) => sum + p.paidAmount, 0);
     const netTotal = collectionTotal - refundTotal;
     const expectedCollection = grandTotal - creditOutstanding - settledWithoutReceipt + creditCollected;
@@ -1149,6 +1150,7 @@ export class POSService {
       otherTotal,
       collectionTotal,
       refundTotal,
+      cashRefundTotal,
       netTotal,
       creditOutstanding,
       creditCollected,
@@ -1160,7 +1162,10 @@ export class POSService {
     };
   }
 
-  static async closeDay(franchiseId: string, closedBy?: string) {
+  static async closeDay(franchiseId: string, closedBy?: string, drawer?: { openingCash: number; countedCash: number }) {
+    if (drawer && ![drawer.openingCash, drawer.countedCash].every(v => Number.isFinite(v) && v >= 0 && Number(v.toFixed(2)) === v)) {
+      throw new Error('Enter non-negative opening and counted cash to two decimal places.');
+    }
     const summary = await this.getDailySummary(franchiseId);
 
     const existing = await prisma.dailySettlement.findUnique({
@@ -1184,6 +1189,9 @@ export class POSService {
         otherTotal: summary.otherTotal,
         grandTotal: summary.grandTotal,
         refundTotal: summary.refundTotal,
+        cashRefundTotal: summary.cashRefundTotal,
+        openingCash: drawer?.openingCash,
+        countedCash: drawer?.countedCash,
         netTotal: summary.netTotal,
         orderCount: summary.orderCount,
         closedBy

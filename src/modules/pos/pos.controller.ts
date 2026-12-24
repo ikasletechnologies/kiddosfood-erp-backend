@@ -157,7 +157,7 @@ export class POSController {
     try {
       const user = (req as any).user;
       const franchiseId = await IsolationUtil.enforceFranchiseMatch(user, req.body.franchiseId);
-      const settlement = await POSService.closeDay(await resolveFranchiseIdOrHq(franchiseId), user?.email || user?.userId);
+      const settlement = await POSService.closeDay(await resolveFranchiseIdOrHq(franchiseId), user?.email || user?.userId, req.body.drawer);
       res.status(201).json(settlement);
     } catch (error: any) {
       res.status(400).json({ error: error.message });

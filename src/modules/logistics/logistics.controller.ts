@@ -89,9 +89,10 @@ export class LogisticsController {
 
   static async completeTransfer(req: Request, res: Response) {
     try {
+      if (req.body?.received == null) throw new Error('Enter received quantities for every line');
       const result = await LogisticsService.completeTransfer(
         req.params.id,
-        (req as any).user
+        (req as any).user, req.body?.received
       );
       res.json(result);
     } catch (error: any) {

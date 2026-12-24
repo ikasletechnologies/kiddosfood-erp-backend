@@ -99,7 +99,8 @@ export class FranchiseOrderController {
         amount, 
         accountId,
         user?.fullName || user?.email || (isHqAdmin ? 'HQ Admin' : 'Franchise User'),
-        isHqAdmin
+        isHqAdmin,
+        typeof req.body.requestId === "string" ? req.body.requestId.slice(0, 100) : undefined
       );
       res.json(updated);
     } catch (e: any) {

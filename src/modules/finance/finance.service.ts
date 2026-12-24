@@ -2279,7 +2279,17 @@ export class FinanceService {
 
       // An internal transfer is two rows (OUT leg + "-IN" leg); cancelling
       // either cancels both so the two accounts stay balanced.
+      if (original.idempotencyKey?.startsWith('hq-receipt:')) {
+        throw new AppError('Cancel the original franchise payment to reverse both accounts.', 409);
+      }
       const legs: any[] = [original];
+      if (original.sourceModule === 'FRANCHISE' && original.approvedBy && !original.reversalOfPaymentId) {
+        const receipt = await tx.payment.findUnique({ where: { idempotencyKey: `hq-receipt:${original.id}` } });
+        if (!receipt || receipt.isCancelled || receipt.paidAmount !== original.paidAmount || receipt.flow !== 'IN') {
+          throw new AppError('Reconcile the HQ receipt before cancelling this payment.', 409);
+        }
+        legs.push(receipt);
+      }
       if (original.type === 'INTERNAL_TRANSFER' && original.paymentNumber) {
         const siblingNumber = original.paymentNumber.endsWith('-IN')
           ? original.paymentNumber.slice(0, -3)
@@ -3726,7 +3736,7 @@ export class FinanceService {
   }
 
   /** Money that really moved. Return credits are SUCCESS too but move none; a branch's payment to HQ does. */
-  private static readonly MONEY_MOVED: any = { OR: [{ status: 'PAID' }, { status: 'SUCCESS', sourceModule: 'FRANCHISE', accountId: { not: null } }] };
+  private static readonly MONEY_MOVED: any = { type: { not: 'REVERSAL' }, OR: [{ status: 'PAID' }, { status: 'SUCCESS', sourceModule: 'FRANCHISE', accountId: { not: null } }] };
 
   static async getDayBookReport(filters: {
     franchiseId?: string;

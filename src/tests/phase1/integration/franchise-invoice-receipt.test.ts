@@ -127,3 +127,35 @@ test('a franchise order still adds its goods once and tells both sides at each s
   assert.deepEqual(await g.stock(), [8, 2]);
   assert.deepEqual(heard.map(h => [h[0], h[1], h[2]]), ['APPROVED', 'DISPATCHED', 'DELIVERED'].map(s => ['franchise-order-updated', branch.id, s]));
 });
+
+test('goods from HQ give the branch a purchase order and receipt copy, without moving stock or money again', async () => {
+  const g = await invoiced(3);
+  const receipts = async (user: any, q = '') => ok(await api(user, 'GET', `/api/franchise/hq-receipts?pageSize=100${q}`));
+  const order = ok(await api(branchAdmin, 'POST', '/api/franchise-orders', { franchiseId: branch.id, orderType: 'STOCK', items: [{ productId: g.product.id, quantity: 2 }] }), 201);
+  for (const status of ['APPROVED', 'DISPATCHED']) ok(await api(admin, 'PATCH', `/api/franchise-orders/${order.id}/status`, { status }));
+  assert.equal((await receipts(branchAdmin)).items.some((r: any) => r.id === order.id), false, 'nothing before the branch confirms');
+  ok(await api(branchAdmin, 'PATCH', `/api/franchise-orders/${order.id}/status`, { status: 'DELIVERED' }));
+  const dc = await g.send(3);
+  ok(await deliver(branchAdmin, dc.id));
+
+  const state = async () => JSON.stringify([await g.stock(), (await prisma.franchise.findUniqueOrThrow({ where: { id: branch.id } })).outstandingAmount, await prisma.procurementOrder.count(), await prisma.goodsReceipt.count(), await prisma.stockMovement.count()]);
+  const before = await state();
+  const list = await receipts(branchAdmin);
+  assert.equal(await state(), before);
+
+  const fromOrder = list.items.find((r: any) => r.id === order.id);
+  assert.deepEqual([fromOrder.receiptNumber, fromOrder.purchaseOrderNumber, fromOrder.branch.name, fromOrder.items[0].sku, fromOrder.items[0].quantity],
+    [`GRN-${order.orderNumber}`, order.orderNumber, branch.name, g.sku, 2]);
+  assert.ok(fromOrder.receivedBy);
+  const fromChallan = list.items.find((r: any) => r.id === dc.id);
+  assert.deepEqual([fromChallan.receiptNumber, fromChallan.purchaseOrderNumber, fromChallan.invoiceNum, fromChallan.items[0].quantity], [`GRN-${dc.challanNumber}`, null, g.invoice.invoiceNum || fromChallan.invoiceNum, 3]);
+
+  // A later change to the order (a payment) must not move the receipt date.
+  await prisma.franchiseOrder.update({ where: { id: order.id }, data: { paymentStatus: 'PAID' } });
+  assert.equal((await receipts(branchAdmin)).items.find((r: any) => r.id === order.id).receivedAt, fromOrder.receivedAt);
+
+  assert.equal((await receipts(otherAdmin)).total, 0);
+  assert.equal((await receipts(otherAdmin, `&franchiseId=${branch.id}`)).total, 0, 'a branch cannot ask for another branch');
+  assert.equal((await receipts(admin, `&franchiseId=${branch.id}`)).total, list.total);
+  assert.deepEqual((await receipts(branchAdmin, `&search=${order.orderNumber}`)).items.map((r: any) => r.id), [order.id]);
+});
